@@ -11,8 +11,11 @@ import workspaceRouter, { carrierWebhook } from './routes/workspace.route.js';
 import { unifiedLogin } from './controllers/unified-login.controller.js';
 import { authenticationThrottle } from './utils/auth-throttle.js';
 
-export function createApp() {
+export function createApp({ tenantCompanyId, managedSignup, onboardCompany } = {}) {
   const app = express();
+  app.locals.tenantCompanyId = tenantCompanyId;
+  app.locals.managedSignup = managedSignup;
+  app.locals.onboardCompany = onboardCompany;
   app.disable('x-powered-by');
   app.use(helmet());
   const origins = (process.env.CORS_ORIGINS || '')
@@ -33,6 +36,24 @@ export function createApp() {
   }
   if (process.env.NODE_ENV !== 'test') app.use(morgan('dev'));
 
+  app.get('/health', (req, res) => {
+    const ready = mongoose.connection.readyState === 1;
+    const revision = process.env.RENDER_GIT_COMMIT;
+    res.status(ready ? 200 : 503).json({
+      status: ready ? 'ok' : 'unavailable',
+      database: ready ? 'connected' : 'disconnected',
+      revision: /^[a-f0-9]{40}$/i.test(revision || '') ? revision : null,
+    });
+  });
+  if (tenantCompanyId) {
+    app.use((req, res, next) => {
+      if (mongoose.connection.readyState !== 1) {
+        return res.status(503).json({ message: 'Company database is temporarily unavailable' });
+      }
+      next();
+    });
+  }
+
   // Razorpay signature verification requires the original request body.
   app.post('/billing/webhook', express.raw({ type: 'application/json', limit: '1mb' }), paymentWebhook);
 
@@ -43,15 +64,6 @@ export function createApp() {
   app.post('/carrier-events/:companyId', carrierWebhook);
   app.post('/auth/login', unifiedLogin);
   app.use('/workspace', workspaceRouter);
-  app.get('/health', (req, res) => {
-    const ready = mongoose.connection.readyState === 1;
-    const revision = process.env.RENDER_GIT_COMMIT;
-    res.status(ready ? 200 : 503).json({
-      status: ready ? 'ok' : 'unavailable',
-      database: ready ? 'connected' : 'disconnected',
-      revision: /^[a-f0-9]{40}$/i.test(revision || '') ? revision : null,
-    });
-  });
   app.use('/api/owner', ownerRouter);
   app.use('/billing', billingRouter);
   app.use('/owner', express.static(fileURLToPath(new URL("../public/owner", import.meta.url))));
@@ -76,4 +88,6 @@ export function createApp() {
 
   return app;
 }
-  
+   
+      
+       

@@ -256,7 +256,7 @@ const getBranchByAdminUniqueId = async (req, res) => {
 const getBranchCity = async (req, res) => {
   try {
     const { city } = req.params;
-    const companyId = req.user?.companyId || req.query.companyId;
+    const companyId = req.user?.companyId;
 
     if (!city) {
       return res.status(400).json({ message: "City is required in params." });

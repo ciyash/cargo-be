@@ -16,7 +16,7 @@ export async function quotaStatus(companyId,branchId) {
   return {company:companyQuota,franchise,canBook:!company.isBlocked&&companyQuota.available>0&&(!franchise||franchise.available>0),blocked:!!company.isBlocked};
 }
 const capacity=(prefix,totalKey)=>({$gt:[{$ifNull:[`$${prefix}.${totalKey}`,0]},{$add:[{$ifNull:[`$${prefix}.used`,0]},{$ifNull:[`$${prefix}.held`,0]}]}]});
-export async function changeQuota(booking,kind,session,actor='') {
+export async function changeQuota(booking,kind,session,actor='',{unlimited=false}={}) {
   const from=booking.quotaStatus||'none';
   const transitions={reserve:['none','held'],consume:from==='held'?['held','consumed']:['none','consumed'],release:['held','released'],restore:['consumed','restored']};
   const transition=transitions[kind];if(!transition||from!==transition[0])return false;
@@ -25,12 +25,12 @@ export async function changeQuota(booking,kind,session,actor='') {
   const reserving=kind==='reserve'||kind==='consume'&&from==='none';
   const delta=kind==='reserve'?{held:1}:kind==='consume'?{used:1,...(from==='held'?{held:-1}:{})}:kind==='release'?{held:-1}:{used:-1};
   const increments=prefix=>Object.fromEntries([...Object.entries(delta).map(([key,value])=>[`${prefix}.${key}`,value]),[`${prefix}.revision`,1]]);
-  const filter={_id:booking.companyId,...(reserving?{isBlocked:{$ne:true},$expr:capacity('bookingQuota','purchased')}:{})};
+  const filter={_id:booking.companyId,...(reserving?{isBlocked:{$ne:true},...(!unlimited?{$expr:capacity('bookingQuota','purchased')}:{})}:{})};
   if(delta.held===-1)filter['bookingQuota.held']={$gte:1};if(delta.used===-1)filter['bookingQuota.used']={$gte:1};
   const result=await Company.updateOne(filter,{$inc:increments('bookingQuota')},{session});
-  if(result.matchedCount!==1)throw new ApiError(reserving?402:409,reserving?'Company booking quota exhausted. Purchase an additional booking pack.':'Quota changed; refresh and retry');
+  if(result.matchedCount!==1)throw new ApiError(reserving?402:409,reserving?(unlimited?'Company booking access changed. Refresh and retry.':'Company booking quota exhausted. Purchase an additional booking pack.'):'Quota changed; refresh and retry');
   if(branch.ownershipType==='franchise') {
-    const branchFilter={_id:branch._id,companyId:booking.companyId,...(reserving?{$expr:capacity('franchiseQuota','allocated')}:{})};
+    const branchFilter={_id:branch._id,companyId:booking.companyId,...(reserving&&!unlimited?{$expr:capacity('franchiseQuota','allocated')}:{})};
     if(delta.held===-1)branchFilter['franchiseQuota.held']={$gte:1};if(delta.used===-1)branchFilter['franchiseQuota.used']={$gte:1};
     const updated=await Branch.updateOne(branchFilter,{$inc:increments('franchiseQuota')},{session});
     if(updated.matchedCount!==1)throw new ApiError(403,'Franchise allowance exhausted or changed. Contact your company admin.');

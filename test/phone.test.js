@@ -28,7 +28,7 @@ test('contact write boundary rejects invalid phones but leaves optional values, 
   assert.equal((await fetch(url+'?mobile=123')).status,200);
 });
 test('domestic shipping rejects invalid sender or receiver phones before courier calls',()=>{
-  const body={category:'domestic',originId:'origin',destinationCountry:'India',destinationPostalCode:'500001',toCity:'Hyderabad',receiverState:'Telangana',senderName:'Sender',receiverName:'Receiver',senderAddress:'Origin road',receiverAddress:'Destination road',senderMobile:'9999999999',receiverMobile:'8888888888',bookingType:'paid',valueOfGoods:0,packages:[{quantity:1,weight:1,length:1,width:1,height:1,unitPrice:1,packageType:'Box',contains:'Books'}]};
+  const body={category:'domestic',originId:'507f1f77bcf86cd799439011',destinationCountry:'India',destinationPostalCode:'500001',toCity:'Hyderabad',receiverState:'Telangana',senderName:'Sender',receiverName:'Receiver',senderAddress:'Origin road',receiverAddress:'Destination road',senderMobile:'9999999999',receiverMobile:'8888888888',bookingType:'paid',valueOfGoods:0,packages:[{quantity:1,weight:1,length:1,width:1,height:1,unitPrice:1,packageType:'Box',contains:'Books'}]};
   assert.equal(normalizeShipment(body).senderMobile,'9999999999');
   for(const key of ['senderMobile','receiverMobile'])for(const value of ['123456789','12345678901','+919999999999'])assert.throws(()=>normalizeShipment({...body,[key]:value}),/exactly 10/);
 });

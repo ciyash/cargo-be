@@ -13,9 +13,9 @@ import { encryptCredentials, decryptCredentials, providerCatalog } from "../src/
 import { activatePayment, validateCapturedPayment, signatureValid } from "../src/services/razorpay.js";
 import { createHmac } from 'node:crypto';
 
-test('company holds reduce available capacity; legacy subscriptions never create quota',()=>{
+test('legacy quota accounting remains available independently of monthly booking access',()=>{
   assert.deepEqual(quotaSummary({purchased:10,used:6,held:2}),{total:10,used:6,held:2,remaining:4,available:2});
-  assert.equal(entitlement({bookingQuota:{purchased:1,held:1},billing:{paidUntil:'2099-01-01'}}).canBook,false);
+  assert.equal(entitlement({bookingQuota:{purchased:1,held:1},billing:{paidUntil:'2099-01-01'}}).canBook,true);
   assert.equal(entitlement({bookingQuota:{purchased:20},isBlocked:true}).canBook,false);
 });
 
@@ -96,7 +96,7 @@ test('courier credentials are authenticated encryption; unsupported providers ar
   try{const source={email:'api@example.test',password:'test-password'};const encrypted=encryptCredentials(source);assert.ok(!encrypted.includes(source.password));assert.deepEqual(decryptCredentials(encrypted),source);const parts=encrypted.split('.');const tag=Buffer.from(parts[1],'base64');tag[0]^=1;parts[1]=tag.toString('base64');assert.throws(()=>decryptCredentials(parts.join('.')));assert.deepEqual(providerCatalog().map(p=>p.key),['delhivery']);}finally{if(previous===undefined)delete process.env.COURIER_ENCRYPTION_KEY;else process.env.COURIER_ENCRYPTION_KEY=previous;}
 });
 
-const input=()=>({originId:'origin',category:'domestic',destinationCountry:'India',destinationPostalCode:'500001',toCity:'Hyderabad',receiverState:'Telangana',senderName:'Sender',senderMobile:'9999999999',senderAddress:'Origin address',receiverName:'Receiver',receiverMobile:'8888888888',receiverAddress:'Destination address',valueOfGoods:1000,bookingType:'paid',serviceCharges:5,packages:[{packageType:'Box',contains:'Books',quantity:2,weight:1,length:10,width:20,height:30,unitPrice:50}]});
+const input=()=>({originId:'507f1f77bcf86cd799439011',category:'domestic',destinationCountry:'India',destinationPostalCode:'500001',toCity:'Hyderabad',receiverState:'Telangana',senderName:'Sender',senderMobile:'9999999999',senderAddress:'Origin address',receiverName:'Receiver',receiverMobile:'8888888888',receiverAddress:'Destination address',valueOfGoods:1000,bookingType:'paid',serviceCharges:5,packages:[{packageType:'Box',contains:'Books',quantity:2,weight:1,length:10,width:20,height:30,unitPrice:50}]});
 test('own freight is calculated server side; FOC still has goods value',()=>{
   assert.equal(normalizeShipment({...input(),grandTotal:1}).grandTotal,105);
   const free=normalizeShipment({...input(),bookingType:'FOC'});assert.equal(free.grandTotal,0);assert.equal(free.valueOfGoods,1000);
@@ -111,6 +111,16 @@ test('international booking requires declaration and verified attachment format'
 test('shipment access always has tenant scope and unassigned staff cannot see every branch',()=>{
   assert.deepEqual(shipmentScope({companyId:'tenant',role:'company'}),{companyId:'tenant'});
   const scope=shipmentScope({companyId:'tenant',role:'staff'});assert.equal(scope.companyId,'tenant');assert.ok(scope.$or.every(f=>Object.values(f)[0]==='__unassigned__'));
+});
+
+test('routine booking queries omit attachment bytes and the download query can opt in', async () => {
+  const { Booking } = await import('../src/models/booking.model.js');
+  const ordinary = Booking.find();
+  ordinary._applyPaths();
+  assert.equal(ordinary.projection()['international.documents.data'], 0);
+  const download = Booking.findOne().select('+international.documents.data');
+  download._applyPaths();
+  assert.equal(download.projection()['international.documents.data'], undefined);
 });
 
 test('actual own cancellation restores once and rejects destination staff or loaded shipments',async t=>{

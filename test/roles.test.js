@@ -20,7 +20,7 @@ test('only three business roles; historical account roles keep their work permis
   assert.equal(normalizeRole('company'),'company_admin');assert.equal(normalizeRole('superadmin'),'company_admin');assert.equal(normalizeRole('branch_admin'),'admin');
   for(const role of ['accountant','driver','superviser','employee'])assert.equal(normalizeRole(role),'staff');
   assert.equal(normalizeRole('__proto__'),null);assert.equal(normalizeRole('owner'),null);
-  assert.equal(roleLabel('company'),'Company Admin');assert.equal(roleLabel('admin'),'Branch Admin');assert.equal(roleLabel('driver'),'Staff');
+  assert.equal(roleLabel('company'),'Company Admin');assert.equal(roleLabel('admin'),'City Admin');assert.equal(roleLabel('driver'),'Staff');
   assert.deepEqual(permissionsFor({role:'accountant'}),['accounts','reports']);assert.deepEqual(permissionsFor({role:'driver'}),['delivery']);
   assert.equal(hasPermission({role:'staff',permissions:[]},'bookings'),true);
   assert.equal(hasPermission({role:'staff',permissions:['team','subscription','reports']},'team'),false);
@@ -79,13 +79,15 @@ test('deleted users, unassigned branch staff, blocked companies and expired toke
  await rejected({id,companyId},process.env.JWT_SECRET,-1,401);
 });
 
-test('one login handler accepts existing company credentials and existing staff identifiers',async t=>{
+test('team login accepts company email and staff mobile, and rejects usernames',async t=>{
  const hash=await bcrypt.hash('password123',4);let company={password:hash},kind;
  t.mock.method(Company,'findOne',async()=>company);
  t.mock.method(companyController,'loginCompany',async req=>{kind='company';assert.equal(req.body.email,'admin@example.com');});
- t.mock.method(staffController,'login',async req=>{kind='staff';assert.equal(req.body.identifier,'staff-user');});
+ t.mock.method(staffController,'login',async req=>{kind='staff';assert.equal(req.body.identifier,'9999999999');});
  await unifiedLogin({body:{identifier:'Admin@Example.com',password:'password123'}},{},e=>{throw e;});assert.equal(kind,'company');
- company=null;await unifiedLogin({body:{identifier:'staff-user',password:'password123'}},{},e=>{throw e;});assert.equal(kind,'staff');
+ company=null;await unifiedLogin({body:{identifier:'9999999999',password:'password123'}},{},e=>{throw e;});assert.equal(kind,'staff');
+ const res={status(code){assert.equal(code,400);return this;},json(body){assert.match(body.message,/email or 10-digit mobile/);}};
+ await unifiedLogin({body:{identifier:'staff-user',password:'password123'}},res,e=>{throw e;});
 });
 
 test('proposed company admin activation denies branch users; current DB admin is allowed',async t=>{
@@ -112,6 +114,11 @@ test('Staff retains operational access and quota checks but cannot use billing o
  assert.equal((await fetch(base+'/booking',{method:'POST',headers,body:'{}'})).status,402);
  assert.equal((await fetch(base+'/multi-router/cities',{method:'POST',headers,body:'{}'})).status,403);
  assert.equal((await fetch(base+'/workspace/staff',{headers})).status,403);
+ assert.equal((await fetch(base+'/workspace/STAFF/',{headers})).status,403);
+ assert.equal((await fetch(base+'/MULTI-ROUTER/cities/',{method:'POST',headers,body:'{}'})).status,403);
+ role='admin';
+ assert.equal((await fetch(base+'/workspace/BOOKINGS/',{method:'POST',headers,body:'{}'})).status,403);
+ assert.equal((await fetch(base+'/workspace/bookings/example/CANCEL/',{method:'POST',headers,body:'{}'})).status,403);
  role='company_admin';permissions=[];assert.equal((await fetch(base+'/billing/history',{headers})).status,200);
 });
 
@@ -159,7 +166,7 @@ test('city-based assignments preserve company scope and match the selected city 
 test('a submitted branch from another city is rejected before account creation',async t=>{
  const companyId='507f1f77bcf86cd799439011',branchId='507f1f77bcf86cd799439013';
  t.mock.method(Staff,'findOne',async()=>null);
- t.mock.method(Branch,'exists',async filter=>{assert.equal(filter.companyId,companyId);assert.ok(filter.city.$regex.test('Hyderabad'));return null;});
+ t.mock.method(Branch,'exists',async filter=>{assert.equal(filter.companyId,companyId);assert.equal(filter.branchType,'main');assert.ok(filter.city.$regex.test('Hyderabad'));return null;});
  const save=t.mock.method(Staff.prototype,'save',async()=>assert.fail('Mismatched city must not save'));
  const res={code:200,status(code){this.code=code;return this;},json(body){this.body=body;return this;}};
  await staffController.signup({user:{companyId,role:'company_admin'},body:{name:'Branch Admin',email:'branch@example.test',password:'password123',role:'admin',branchId,branchCity:'Hyderabad'}},res);

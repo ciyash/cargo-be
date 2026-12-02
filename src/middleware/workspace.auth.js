@@ -4,6 +4,7 @@ import Staff from '../models/admin.auth.model.js';
 import Branch from '../models/branch.model.js';
 import { ApiError } from '../utils/api-error.js';
 import { companyAdmin, normalizeRole, roleLabel, permissionsFor } from '../services/roles.js';
+import { cityBookingBranches } from '../services/booking-branch-access.js';
 export const isManager = companyAdmin;
 export function requireManager(req,res,next) { if (!isManager(req.user)) return next(new ApiError(403,'Company admin access required')); next(); }
 export async function workspaceAuth(req,res,next) {
@@ -21,6 +22,12 @@ export async function workspaceAuth(req,res,next) {
       const branch=staff.branchId?await Branch.findOne({_id:staff.branchId,companyId:staff.companyId}).lean():null;
       if(normalizeRole(staff.role)!=='company_admin'&&!branch)throw new ApiError(403,'Assign a company branch before signing in');
       claims={...claims,accountType:'staff',role:normalizeRole(staff.role),permissions:permissionsFor(staff),name:staff.name,branchObjectId:branch?String(branch._id):null,branchId:branch?.branchUniqueId||null,branchName:branch?.name,branchCity:branch?.city};
+      delete claims.bookingBranches;
+      delete claims.bookingBranchCodes;
+      if (claims.role === 'admin' && branch) {
+        claims.bookingBranches = await cityBookingBranches(staff.companyId, branch);
+        claims.bookingBranchCodes = [...new Set([branch.branchUniqueId, ...claims.bookingBranches.map(row => row.branchUniqueId)].filter(Boolean))];
+      }
     }
     const company=await Company.findById(claims.companyId).select('-password').lean();
     if(!company||company.isBlocked)throw new ApiError(403,'Company access is unavailable');

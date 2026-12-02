@@ -4,7 +4,7 @@ import companyAuth from "../middleware/company.auth.js";
 import staffAuth from "../middleware/auth.middleware.js";
 import Company from '../models/company.model.js';
 import Payment from '../models/payment.model.js';
-import { billingStatus, bookingPack } from '../services/billing.js';
+import { billingStatus, monthlyPlan } from '../services/billing.js';
 import { providerCatalog } from '../services/couriers.js';
 import { activatePayment, razorpayConfigured, razorpayRequest, signatureValid } from '../services/razorpay.js';
 import { ApiError } from '../utils/api-error.js';
@@ -12,7 +12,8 @@ const router = express.Router();
 const handle = fn => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
 router.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
 const status = handle(async (req, res) => {
-  res.json({ ...await billingStatus(req.user.companyId,req.user.branchId), checkoutConfigured: razorpayConfigured(), canPay: ['company','company_admin'].includes(req.user.role), testMode: process.env.RAZORPAY_KEY_ID?.startsWith('rzp_test_') !== false });
+  const billing = await billingStatus(req.user.companyId);
+  res.json({ ...billing, checkoutConfigured: razorpayConfigured() && billing.plan.amount !== null, canPay: ['company','company_admin'].includes(req.user.role), testMode: process.env.RAZORPAY_KEY_ID?.startsWith('rzp_test_') !== false });
 });
 router.get('/status', companyAuth, status);
 router.get('/staff-status', staffAuth, status);
@@ -24,15 +25,16 @@ router.post('/orders', handle(async (req, res) => {
   const company = await Company.findById(req.user.companyId).lean();
   if (!company) throw new ApiError(404, 'Company not found');
   if (company.isBlocked) throw new ApiError(403, 'Company is blocked');
-  const purpose=req.body.purpose||'booking-pack';
-  if(!['booking-pack','service'].includes(purpose))throw new ApiError(400,'Invalid payment purpose');
-  const pack=bookingPack(),service=purpose==='service'?providerCatalog().find(p=>p.key===req.body.providerKey&&p.implemented):null;
+  const purpose=req.body.purpose||'subscription';
+  if(!['subscription','service'].includes(purpose))throw new ApiError(400,'Invalid payment purpose');
+  const service=purpose==='service'?providerCatalog().find(p=>p.key===req.body.providerKey&&p.implemented):null;
   if(purpose==='service'&&!service?.fee)throw new ApiError(422,'Service enablement fee is not configured');
-  const amount=purpose==='service'?service.fee:pack.amount;
+  const amount=purpose==='service'?service.fee:monthlyPlan().amount;
+  if (amount === null) throw new ApiError(503, 'Monthly subscription price is not configured');
   const order = await razorpayRequest('POST', 'orders', { amount, currency: 'INR', receipt: randomUUID() });
   if (order.amount !== amount || order.currency !== 'INR' || !/^order_[a-zA-Z0-9]+$/.test(order.id)) throw new ApiError(502, 'Invalid order received from payment provider');
-  await Payment.create({ companyId: company._id, orderId: order.id, amount, purpose,bookings:purpose==='booking-pack'?pack.bookings:0,providerKey:service?.key });
-  res.status(201).json({ orderId: order.id, keyId: process.env.RAZORPAY_KEY_ID, amount, currency: 'INR', companyName: company.name, email: company.email,purpose,bookings:purpose==='booking-pack'?pack.bookings:0 });
+  await Payment.create({ companyId: company._id, orderId: order.id, amount, purpose,providerKey:service?.key });
+  res.status(201).json({ orderId: order.id, keyId: process.env.RAZORPAY_KEY_ID, amount, currency: 'INR', companyName: company.name, email: company.email,purpose });
 }));
 router.post('/verify', handle(async (req, res) => {
   const { razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: signature } = req.body;
@@ -42,7 +44,7 @@ router.post('/verify', handle(async (req, res) => {
   if (!razorpayConfigured() || !signatureValid(`${order.orderId}|${paymentId}`, signature, process.env.RAZORPAY_KEY_SECRET)) throw new ApiError(400, 'Invalid payment signature');
   const payment = await razorpayRequest('GET', `payments/${paymentId}`);
   const result = await activatePayment(order.orderId, payment);
-  res.json({ message: result.purpose==='service'?'Service enabled':'Booking quota added', bookings:result.bookings });
+  res.json({ message: result.purpose==='service'?'Service enabled':result.purpose==='subscription'?'Monthly subscription activated':'Legacy payment confirmed', validTill:result.validTill });
 }));
 router.post('/reconcile', handle(async (req, res) => {
   const { orderId } = req.body;

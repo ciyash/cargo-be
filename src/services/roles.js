@@ -2,7 +2,7 @@ import { ApiError } from '../utils/api-error.js';
 
 // Persist these three roles for new accounts. Historical values remain readable.
 export const ROLES = ['company_admin', 'admin', 'staff'];
-export const ROLE_LABELS = { company_admin: 'Company Admin', admin: 'Branch Admin', staff: 'Staff' };
+export const ROLE_LABELS = { company_admin: 'Company Admin', admin: 'City Admin', staff: 'Staff' };
 export const WORK_PERMISSIONS = ['bookings', 'loading', 'delivery', 'accounts', 'reports'];
 export const PERMISSIONS = [...WORK_PERMISSIONS, 'team', 'settings', 'subscription', 'services', 'branches'];
 const aliases = { company:'company_admin', superadmin:'company_admin', company_admin:'company_admin', admin:'admin', subadmin:'admin', branch_admin:'admin', employee:'staff', staff:'staff', accountant:'staff', superviser:'staff', supervisor:'staff', driver:'staff' };
@@ -47,13 +47,13 @@ export function staffAccessInput(input,actor,originalRole) {
 
 // Classify legacy endpoints too, so their URLs cannot bypass work permissions.
 export function legacyPermission(req) {
-  const base=req.baseUrl||'',route=String(req.route?.path||req.path||'').toLowerCase(),path=(base+route).toLowerCase(),read=['GET','HEAD'].includes(req.method);
+  const base=(req.baseUrl||'').toLowerCase(),route=String(req.route?.path||req.path||'').toLowerCase(),path=base+route,read=['GET','HEAD'].includes(req.method);
   if(base==='/subadmin-auth')return /profile|password/.test(route)?null:'team';
   if(base==='/branch')return read||route==='/daterange'?null:'branches';
   if(base==='/multi-router'||base==='/vehicle'||base==='/extra-charge')return read||/filter|city-wise/.test(route)?null:'settings';
-  if(base==='/cfmaster'&&read)return 'credit-parties';
-  if(['/bank','/item','/vendor'].includes(base))return read?'accounts':'settings';
-  if(['/expensive','/cfmaster','/cfextra-charge','/voucher-generate'].includes(base))return 'accounts';
+  if (['/credit-parties', '/cfmaster'].includes(base)) return read ? 'credit-parties' : 'accounts';
+  if(['/bank','/item'].includes(base))return read?'accounts':'settings';
+  if(['/expensive','/credit-party-charges','/cfextra-charge','/voucher-generate'].includes(base))return 'accounts';
   if(base==='/branch-report')return 'reports';
   if(base==='/parcel-loading')return /report|voucher|details/.test(path)?'loading':'loading';
   if(base==='/parcel-unloading')return 'delivery';

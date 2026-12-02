@@ -4,6 +4,8 @@ import jwt from "jsonwebtoken";
 import { logoMime } from '../utils/company-branding.js';
 import { permissionsFor } from '../services/roles.js';
 import { createRegisteredCompany } from '../services/welcome-bookings.js';
+import { entitlement, TRIAL_DAYS } from '../services/billing.js';
+import { ApiError } from '../utils/api-error.js';
 
 // Public registration always creates an independent company.
 const registerCompany = (req, res) => {
@@ -15,6 +17,8 @@ const registerCompany = (req, res) => {
 // Register Subsidiary
 const registerSubsidiaryCompany = async (req, res) => {
   try {
+    const locals = req.app?.locals;
+    if (locals?.managedSignup) return res.status(403).json({ message: 'Register through the shared signup page' });
     if(req.body.parentCompanyId)return res.status(403).json({message:'Public registration cannot attach a company to another company'});
     if (req.body.logoText !== undefined && (typeof req.body.logoText !== 'string' || (req.body.logoText.trim() !== '' && !/^[a-z]{2}$/i.test(req.body.logoText.trim())))) return res.status(400).json({ message: 'Enter exactly two letters for the logo, or leave blank to use company initials' });
     if (req.file && !logoMime(req.file.buffer)) return res.status(400).json({ message: 'Upload a PNG, JPEG or WebP company logo up to 5 MB' });
@@ -45,7 +49,9 @@ const registerSubsidiaryCompany = async (req, res) => {
 
     const hashed = await bcrypt.hash(password, 10);
 
-    const newCompany = await createRegisteredCompany({
+    const tenantCompanyId = req.app?.locals.tenantCompanyId;
+    const companyData = {
+      ...(tenantCompanyId ? { _id: tenantCompanyId } : {}),
       logoText: req.body.logoText?.trim() || '',
       name,
       email,
@@ -58,12 +64,20 @@ const registerSubsidiaryCompany = async (req, res) => {
       parentCompany: parentCompanyId,
       subscription: {
         plan: "monthly",
-        validTill: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
+        validTill: new Date(Date.now() + TRIAL_DAYS * 24 * 60 * 60 * 1000)
       }
-    });
+    };
+    if (locals?.onboardCompany) {
+      await new Company(companyData).validate();
+      const { created, ...result } = await locals.onboardCompany(companyData, hash => bcrypt.compare(password, hash));
+      return res.status(created ? 201 : 200).json({ msg: "Company registered successfully", ...result });
+    }
+    const newCompany = await createRegisteredCompany(companyData);
 
     res.status(201).json({ msg: parentCompanyId ? "Subsidiary registered" : "Company registered successfully", company: newCompany });
   } catch (err) {
+    if (err instanceof ApiError) return res.status(err.status).json({ message: err.message });
+    if (err.name === 'ValidationError') return res.status(400).json({ message: err.message });
     if (err.code === 11000) return res.status(409).json({ message: "Company already exists" });
     res.status(500).json({ error: err.message });
   }
@@ -121,7 +135,6 @@ const loginCompany = async (req, res) => {
     // Sign token
     const token = jwt.sign(tokenPayload, process.env.COMPANY_SECRET, {expiresIn: "1d"});
 
-       console.log("🔐 Logged in Company ID:", tokenPayload.companyId);
 
     res.status(200).json({
       message: "Company logged in successfully",
@@ -392,11 +405,11 @@ const checkMembershipStatus = async (req, res) => {
     const { companyId } = req.params;
     const company = await Company.findById(companyId);
 
-    if (!company || !company.subscription?.validTill) {
+    if (!company) {
       return res.json({ hasActiveMembership: false });
     }
 
-    const isActive = new Date(company.subscription.validTill) > new Date();
+    const isActive = entitlement(company).canBook;
 
     res.json({ hasActiveMembership: isActive });
   } catch (err) {

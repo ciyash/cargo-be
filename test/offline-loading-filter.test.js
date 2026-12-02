@@ -17,7 +17,7 @@ test('offline loading uses validated dates and preserves company and route filte
   Booking.aggregate=async()=>[{totalRecords:1}];
   try{
     const res=response();
-    await controller.getBookingsBetweenDates({user:{companyId:'company-a'},body:{startDate:'2026-11-12',endDate:'2026-11-13',fromCity:'Hyderabad',pickUpBranch:'HYLA2334'},query:{}},res);
+    await controller.getBookingsBetweenDates({user:{companyId:'company-a',role:'admin',branchId:'MAIN001',bookingBranchCodes:['MAIN001','HYLA2334']},body:{startDate:'2026-11-12',endDate:'2026-11-13',fromCity:'Hyderabad',pickUpBranch:'HYLA2334'},query:{}},res);
     assert.equal(res.statusCode,200);
     assert.deepEqual(res.body.data,[row]);
     assert.equal(captured.companyId,'company-a');

@@ -4,7 +4,7 @@ import { workspaceAuth } from './workspace.auth.js';
 import { authorizeLegacy } from '../services/roles.js';
 import { withLegacyDataScope } from '../services/legacy-data-scope.js';
 
-dotenv.config();
+dotenv.config({ path: process.env.DOTENV_CONFIG_PATH });
 
 const auth = (req, res, next) => {
   // Covered by test/roles.test.js: existing company credentials, stale JWT roles,

@@ -3,6 +3,8 @@ import 'dotenv/config';
 import mongoose from 'mongoose';
 import { createApp } from './app.js';
 import { validateEnvironment } from './config/environment.js';
+import { bindTenantDatabase } from './services/tenant-database.js';
+import { loadCompanyOnboarding } from './services/company-onboarding.js';
 
 let server;
 let stopping = false;
@@ -47,7 +49,11 @@ async function shutdown() {
 
 async function start() {
   // 1. Check required settings from .env.
-  const { port } = validateEnvironment();
+  const { port, tenantCompanyId } = validateEnvironment();
+  const managedSignup = process.env.TENANT_MANAGED_SIGNUP === 'true';
+  const onboardingFile = process.env.COMPANY_ONBOARDING_FILE;
+  if (managedSignup && !tenantCompanyId) throw new Error('Managed signup requires a dedicated company ID');
+  if (onboardingFile && tenantCompanyId) throw new Error('Use a separate backend for shared signup');
 
   // 2. Connect to MongoDB before accepting requests.
   mongoose.set('bufferCommands', false);
@@ -55,6 +61,7 @@ async function start() {
   try {
     await mongoose.connect(process.env.MONGO_URI, {
       serverSelectionTimeoutMS: 10000,
+      ...(tenantCompanyId ? { heartbeatFrequencyMS: 1000 } : {}),
       maxPoolSize: 20,
       minPoolSize: 0,
       autoIndex: process.env.NODE_ENV !== 'production',
@@ -70,6 +77,7 @@ async function start() {
     await mongoose.disconnect();
     return;
   }
+  if (tenantCompanyId) await bindTenantDatabase(mongoose.connection.db, tenantCompanyId);
 
   console.log('[MongoDB] Connected');
   mongoose.connection.on('disconnected', () => {
@@ -83,7 +91,8 @@ async function start() {
   });
 
   // 3. Start the Express app defined in app.js.
-  const app = createApp();
+  const onboardCompany = onboardingFile ? await loadCompanyOnboarding(mongoose.connection.db, onboardingFile) : undefined;
+  const app = createApp({ tenantCompanyId, managedSignup, onboardCompany });
   server = app.listen(port, () => {
     console.log('Server running on port ' + port);
   });
@@ -107,4 +116,4 @@ start().catch(async error => {
   process.exitCode = 1;
   await shutdown();
 });
-  
+     

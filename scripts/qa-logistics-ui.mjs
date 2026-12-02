@@ -21,10 +21,13 @@ try{
   const call=(method,params={})=>new Promise((resolve,reject)=>{const id=++seq;pending.set(id,{resolve,reject});ws.send(JSON.stringify({id,method,params}));});
   const branches=[{_id:'507f1f77bcf86cd799439021',branchUniqueId:'HYD001',name:'Hyderabad HQ',city:'Hyderabad',location:'Ameerpet',address:'Origin road',pincode:'500016',country:'India',ownershipType:'own'},{_id:'507f1f77bcf86cd799439022',branchUniqueId:'VJA001',name:'Vijayawada Franchise',city:'Vijayawada',address:'Destination road',pincode:'520010',country:'India',ownershipType:'franchise',franchiseQuota:{allocated:100,used:0,held:0}}];
   const context={company:{_id:'507f1f77bcf86cd799439011',name:'QA Logistics',operatingCategories:'both'},user:{role:'company',name:'QA owner'},canManage:true,canPay:true,branches,quota:{total:10000,used:0,held:0,available:10000,canBook:true,pack:{bookings:10000,amount:500000}},services:[{key:'delhivery',name:'Delhivery',categories:['domestic'],implemented:true,wallet:false,tracking:true,fee:10000,note:'Mock Delhivery adapter fixture',connection:{enabled:true,connected:true,environment:'staging'}}]};
-  if(process.argv.includes('--offer'))Object.assign(context.quota,{total:100,available:100,freeGranted:100,pack:{bookings:1000,amount:100,currency:'INR',testOffer:true}});
+  const subscriptionCheck=process.argv.includes('--offer');
+  let checkoutConfigured=false;
+  if(subscriptionCheck)Object.assign(context.quota,{status:'trial',validUntil:'2099-01-16T00:00:00Z',unlimited:true,plan:{amount:null,currency:'INR',days:30}});
   const cities=[{_id:'507f1f77bcf86cd799439061',cityName:'Hyderabad',state:'Telangana',country:'India'},{_id:'507f1f77bcf86cd799439062',cityName:'Vijayawada',state:'Andhra Pradesh',country:'India'}];context.cities=cities;
   let packageOptions=[{name:'Box'},{name:'Bag'}],dispatchOptions=[{name:'Surface'}];
   let profileDelay=0,branchDelay=0,cityDelay=0,assignedProfile=true;
+  let assignedBranch=branches[0];
   if(process.argv.includes('--pickup-default'))branches.push({_id:'507f1f77bcf86cd799439023',branchUniqueId:'HYD002',name:'Hyderabad East',city:'Hyderabad',country:'India'});
   if(process.argv.includes('--cities')){cities.length=0;branches.length=0;}
   const companyToken=Buffer.from(JSON.stringify({alg:'HS256',typ:'JWT'})).toString('base64url')+'.'+Buffer.from(JSON.stringify({role:'company',companyId:context.company._id,exp:Math.floor(Date.now()/1000)+3600})).toString('base64url')+'.qa-only';
@@ -39,12 +42,24 @@ try{
     else if(['/vehicle','/Vehicle'].includes(u.pathname))body=[];
     else if(u.pathname==='/voucher-generate/credit-voucher-generate')body={data:creditRows};
     else if(u.pathname==='/voucher-generate'&&request.method==='POST')body={success:true};
+    else if(process.argv.includes('--receipt')&&/^\/booking\/grnNo\/100[1-4]$/.test(u.pathname)){
+      const grnNo=Number(u.pathname.split('/').at(-1));
+      body={booking:{...deliveryRow,grnNo,lrNumber:'QA/'+grnNo,companyId:context.company,toCity:'Vijayawada',fromCity:'Hyderabad',receiverAddress:'Receiver address',
+        bookingType:grnNo===1003?'FOC':'paid',fulfilment:grnNo===1004?'external':'own',grandTotal:grnNo===1001?213:grnNo===1004?315:undefined,
+        totalQuantity:2,totalCharge:0,serviceCharges:13,packages:[{contains:'Books',packageType:'Box',quantity:2,weight:3,unitPrice:100}]}};
+    }
     else if(u.pathname==='/booking/grnNo/1001')body={booking:deliveryRow};
     else if(u.pathname==='/booking/grnNo/1002'&&request.method==='GET')body={booking:cancelRow};
     else if(u.pathname==='/booking/delivery-booking'){deliveryRow.bookingStatus=4;body={success:true,message:'Delivered'};}
     else if(u.pathname==='/booking/cancelBooking/1002'){cancelRow.bookingStatus=5;cancelRow.refundAmount=200;body={success:true,message:'Cancelled',booking:cancelRow};}
-    else if(u.pathname==='/subadmin-auth/profile')body={name:'Booking staff',role:context.user.role,roleVersion:2,branchId:assignedProfile?branches[0]:null,companyId:context.company};
-    else if(u.pathname==='/billing/staff-status'||u.pathname==='/billing/status')body={...context.quota,checkoutConfigured:false,testMode:!process.argv.includes('--offer'),pack:{...context.quota.pack,currency:'INR'}};
+    else if(u.pathname==='/subadmin-auth/profile')body={name:'Booking staff',role:context.user.role,roleVersion:2,branchId:assignedProfile?assignedBranch:null,companyId:context.company};
+    else if(u.pathname==='/billing/staff-status'||u.pathname==='/billing/status')body={...context.quota,checkoutConfigured,testMode:true,pack:{...context.quota.pack,currency:'INR'}};
+    else if(u.pathname==='/workspace/branch-wallets')body=process.argv.includes('--branch-edit')?branches.map(branch=>({branchId:branch._id,balancePaise:branch.walletBalancePaise??17000})):[];
+    else if(u.pathname==='/workspace/courier-wallet-alerts')body=[];
+    else if(u.pathname==='/workspace/branch-wallet'){
+      const branchCode=u.searchParams.get('branch');
+      body={balancePaise:branchCode==='HYD001'?17000:branchCode==='VJA001'?0:process.argv.includes('--branch-pickup-wallet')&&(!branchCode||branchCode===assignedBranch.branchUniqueId)?50000:null,branchName:branches.find(branch=>branch.branchUniqueId===branchCode)?.name};
+    }
     else if(u.pathname==='/company/login')body={token:companyToken,role:'admin',accountType:'company',permissions:['bookings','loading','delivery','accounts','reports','team','subscription','branches','settings','services'],company:context.company};
     else if(u.pathname==='/company/branding')body={companyId:context.company._id,name:context.company.name,logoText:'QL'};
     else if(u.pathname==='/company/branches'&&request.method==='GET')body=branches;
@@ -71,12 +86,23 @@ try{
     else if(u.pathname==='/extra-charge/filter-city-wise')body=[];
     else if(u.pathname==='/auth/login')body={token:'qa-session-token',role:context.user.role,roleLabel:context.user.roleLabel,permissions:context.user.permissions,accountType:'staff'};
     else if(u.pathname==='/workspace/context')body=context;
-    else if(u.pathname==='/workspace/services/delhivery/connect'){const input=JSON.parse(request.postData);Object.assign(context.services[0].connection,{connected:true,accountLabel:input.clientName,environment:input.environment});body={connected:true};}
+    else if(u.pathname==='/workspace/pickup-branches')body={branches:branches.filter(branch=>branch.city===assignedBranch.city),defaultBranchCode:branches[0].branchUniqueId};
+    else if(process.argv.includes('--branch-edit')&&request.method==='PATCH'&&/^\/workspace\/branches\/[^/]+(?:\/wallet)?$/.test(u.pathname)){
+      const branch=branches.find(row=>row._id===u.pathname.split('/')[3]),input=JSON.parse(request.postData);
+      if(u.pathname.endsWith('/wallet')){assert.equal(input.expectedBalancePaise,17000);branch.walletBalancePaise=Math.round(Number(input.amount)*100);body={branchId:branch._id,balancePaise:branch.walletBalancePaise};}
+      else{Object.assign(branch,input);body={data:branch};}
+    }
+    else if(u.pathname==='/workspace/services/delhivery/connect'){const input=JSON.parse(request.postData);Object.assign(context.services[0].connection,{connected:true,accountLabel:'Delhivery',environment:input.environment});body={connected:true};}
+    else if(u.pathname==='/workspace/services/delhivery/shipment-details'&&request.method==='PATCH'){const {clientName,sellerGst}=JSON.parse(request.postData);Object.assign(context.services[0].connection,{clientName,sellerGst});body={clientName,sellerGst};}
     else if(u.pathname.startsWith('/workspace/branches/')&&u.pathname.endsWith('/courier')){const id=u.pathname.split('/')[3],branch=branches.find(b=>b._id===id);Object.assign(branch,JSON.parse(request.postData));body=branch;}
     else if(u.pathname==='/workspace/staff'&&request.method==='POST'){body={...JSON.parse(request.postData),_id:'507f1f77bcf86cd799439041'};team.push({...body,branchId:branches.find(b=>b._id===body.branchId)});}
     else if(u.pathname.startsWith('/workspace/staff/')&&request.method==='PATCH'){body=JSON.parse(request.postData);Object.assign(team.find(u=>u._id===body._id)||{},body);}
     else if(u.pathname==='/workspace/staff')body=team.map(u=>({...u,branchId:typeof u.branchId==='string'?branches.find(b=>b._id===u.branchId):u.branchId}));
     else if(u.pathname==='/workspace/bookings'&&request.method==='GET')body={rows:bookings,totals:{total:bookings.length,freight:bookings.reduce((n,b)=>n+b.grandTotal,0)},pagination:{page:1,pages:bookings.length?1:0,total:bookings.length,limit:25}};
+    else if(u.pathname==='/workspace/coverage'){
+      const available=JSON.parse(request.postData).destinationPostalCode!=='110002';
+      body={available,message:available?'Delhivery prepaid delivery is available for this PIN.':'Delhivery prepaid delivery is unavailable for this PIN.'};
+    }
     else if(u.pathname==='/workspace/options'){const input=JSON.parse(request.postData),own=input.toCity==='Vijayawada';body={route:{own,origin:branches[0],destination:own?branches[1]:null,reason:own?'Both ends are served by the company network.':'No complete own-network route; choose an enabled courier.'},quotes:[own?{providerKey:'own',name:context.company.name,amount:50,currency:'INR'}:{providerKey:'delhivery',courierId:'S',name:'Delhivery Surface',amount:80,currency:'INR',estimated:true}]};}
     else if(u.pathname==='/workspace/bookings'&&request.method==='POST'){const data=JSON.parse(request.postData);body={...data,_id:'507f1f77bcf86cd79943903'+bookings.length,grnNo:1001+bookings.length,lrNumber:'QA/'+(1001+bookings.length),fulfilment:data.providerKey==='own'?'own':'external',provider:data.providerKey==='own'?undefined:{key:'delhivery',courierName:'Delhivery Surface',awb:'123456789012',environment:'staging'},trackingEvents:[],confirmationStatus:'confirmed',quotaStatus:'consumed',bookingStatus:0,shipmentStage:'Booked',grandTotal:data.expectedAmount,bookingDate:new Date().toISOString(),pickUpBranchname:'Hyderabad HQ'};bookings.push(body);context.quota.used++;context.quota.available--;}
     else if(/^\/workspace\/bookings\/[^/]+$/.test(u.pathname)&&request.method==='GET')body=bookings.find(b=>b._id===u.pathname.split('/').at(-1));
@@ -221,6 +247,116 @@ try{
       }
     }
     assert.deepEqual(errors,[]);console.log('PASS: offline loading origin defaults and branch filtering for Admin, Branch Admin and Staff. Mock APIs only.');await call('Browser.close');
+  }else if(process.argv.includes('--courier-connect')){
+    await go('/courier-services');await click('Reconnect Delhivery');
+    const connectFields='section[aria-label="Connect Delhivery"] :is(input, select)';
+    assert.deepEqual(await ev('Array.from(document.querySelectorAll('+JSON.stringify(connectFields)+')).map(input=>input.name)'),['apiEnvironment','apiToken']);
+    const fillNamed=(name,value)=>ev('(()=>{const e=document.querySelector("[name="+ '+JSON.stringify(name)+' +"]");e.value='+JSON.stringify(value)+';e.dispatchEvent(new Event("input",{bubbles:true}));})()');
+    await fillNamed('apiToken','qa-staging-token');
+    await click('Test & save connection');await text('Courier connected to your company account.');
+    const connection=requests.find(request=>request.url==='/workspace/services/delhivery/connect'&&request.method==='POST');
+    assert.deepEqual(JSON.parse(connection.body),{environment:'staging',apiToken:'qa-staging-token'});
+    await text('Shipment account details');
+    await ev('Array.from(document.querySelectorAll("summary")).find(summary=>summary.textContent.trim()==="Shipment account details").click()');
+    await fillNamed('clientName','QA Client');await fillNamed('sellerGst','36ABCDE1234F1Z5');
+    await click('Save shipment details');await text('Delhivery shipment details saved.');
+    assert.deepEqual(errors,[]);console.log('PASS: token-only courier connection and separate shipment details. Mock APIs only.');await call('Browser.close');
+  }else if(process.argv.includes('--early-coverage')){
+    await go('/courier-booking');await text('Route & destination');
+    await fill('toCity','Delhi');await fill('receiverState','Delhi');await fill('destinationPostalCode','110002');
+    await click('Check coverage');await text('Delhivery prepaid delivery is unavailable for this PIN.');
+    assert.equal(await ev('!!document.querySelector("[formControlName=senderName]")'),false);
+    await fill('destinationPostalCode','110001');
+    await click('Check coverage');await text('Delhivery prepaid delivery is available for this PIN.');
+    await until('!!document.querySelector("[formControlName=senderName]")');
+    const coverage=requests.filter(request=>request.method==='POST'&&request.url==='/workspace/coverage');
+    assert.equal(coverage.length,2);
+    assert.equal(JSON.parse(coverage[0].body).packages,undefined);
+    assert.equal(JSON.parse(coverage[0].body).senderName,undefined);
+    assert.equal(requests.some(request=>request.method==='POST'&&request.url==='/workspace/options'),false);
+    assert.deepEqual(errors,[]);console.log('PASS: first-step coverage blocks unavailable PINs and continues without sending customer or parcel details. Mock APIs only.');await call('Browser.close');
+  }else if(process.argv.includes('--receipt')){
+    await call('Page.addScriptToEvaluateOnNewDocument',{source:'window.print=()=>{window.printCalls=(window.printCalls||0)+1;};'});
+    const loadReceipt=async(grn,query='')=>{
+      await call('Page.navigate',{url:'http://127.0.0.1:4280/printgrn/'+grn+query});
+      await text('QA/'+grn);await until('!!document.querySelector(".receipt-qr svg")');
+    };
+    await loadReceipt(1001);
+    await text('Total amount');assert.match(await ev('document.querySelector(".net-amount").innerText'),/₹213\.00/);
+    await click('Print receipt');assert.equal(await ev('window.printCalls'),1);
+    await call('Emulation.setEmulatedMedia',{media:'print'});
+    assert.equal(await ev('getComputedStyle(document.querySelector(".receipt-toolbar")).display'),'none');
+    assert.match(await ev('document.querySelector(".net-amount").innerText'),/₹213\.00/);
+    const pdf=Buffer.from((await call('Page.printToPDF',{preferCSSPageSize:true})).data,'base64');
+    const structure=pdf.toString('latin1');
+    assert.equal((structure.match(/\/Type\s+\/Page\b/g)||[]).length,1);
+    const page=structure.match(/\/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)\s*\]/);
+    assert.ok(page&&Math.abs(Number(page[1])-595.28)<2&&Math.abs(Number(page[2])-841.89)<2,'A4 print size');
+    await call('Emulation.setEmulatedMedia',{media:'screen'});
+    await loadReceipt(1002,'?print=1');await until('window.printCalls===1');
+    assert.match(await ev('document.querySelector(".net-amount").innerText'),/₹213\.00/);
+    await loadReceipt(1003);assert.match(await ev('document.querySelector(".net-amount").innerText'),/₹0\.00/);
+    await loadReceipt(1004);assert.match(await ev('document.querySelector(".net-amount").innerText'),/₹315\.00/);
+    assert.deepEqual(errors,[]);console.log('PASS: saved, legacy, FOC and courier totals; receipt-only A4 PDF; print button and automatic print. Mock APIs only.');await call('Browser.close');
+  }else if(process.argv.includes('--branch-edit')){
+    Object.assign(branches[0],{cityId:cities[0]._id,state:cities[0].state,phone:9999999999});
+    await call('Page.addScriptToEvaluateOnNewDocument',{source:'localStorage.setItem("auth-token",'+JSON.stringify(companyToken)+');localStorage.setItem("auth-user",'+JSON.stringify(JSON.stringify({role:'company_admin',accountType:'company',company:context.company}))+');'});
+    await go('/create-admin#company-branches');await text('WALLET ACTIONS');await text('₹170.00');
+    await click('Edit branch');await text('Save branch');
+    assert.equal(await ev('document.querySelector("#branch-name").value'),'Hyderabad HQ');
+    await ev('(()=>{const e=document.querySelector("#branch-name");e.value="Updated Hyderabad";e.dispatchEvent(new Event("input",{bubbles:true}));})()');
+    await click('Save branch');await text('Branch details updated.');
+    assert.equal(branches[0].name,'Updated Hyderabad');
+    await click('Edit balance');await text('New wallet balance');
+    assert.equal(await ev('document.querySelector("[name=newBalance]").value'),'170.00');
+    await ev('(()=>{const e=document.querySelector("[name=newBalance]");e.value="85.75";e.dispatchEvent(new Event("input",{bubbles:true}));})()');
+    await click('Save balance');await text('Wallet balance updated for Updated Hyderabad.');
+    assert.equal(branches[0].walletBalancePaise,8575);
+    assert.deepEqual(errors,[]);console.log('PASS: branch edit and wallet balance correction from the company branches table. Mock APIs only.');await call('Browser.close');
+  }else if(process.argv.includes('--branch-pickup-wallet')){
+    Object.assign(branches[0],{name:'Ameerpet',branchType:'main'});
+    assignedBranch={...branches[0],_id:'507f1f77bcf86cd799439023',name:'KPHB Colony',branchUniqueId:'HYD002',branchType:'normal'};
+    branches.push(assignedBranch);
+    context.user={role:'admin',name:'QA City Admin'};
+    await call('Page.addScriptToEvaluateOnNewDocument',{source:'localStorage.setItem("auth-token","qa-session-token");localStorage.setItem("auth-user",JSON.stringify({role:"admin"}));'});
+    await go('/booking');await until('location.pathname==="/sub-booking"');
+    await until('document.querySelector("#sub-booking-pickup-branch")?.value==="HYD001"');
+    assert.equal(await ev('document.querySelector("#sub-booking-from-city").value'),'Hyderabad');
+    assert.deepEqual(await ev('Array.from(document.querySelector("#sub-booking-pickup-branch").options).slice(1).map(option=>option.text)'),['Ameerpet (Main)','KPHB Colony']);
+    await text('Wallet ₹170.00');
+    assert.equal(await ev('document.querySelector("app-header .branch-label").innerText.trim()'),'Ameerpet');
+    assert.equal(await ev('!!document.querySelector("[formControlName=toCity] option[value=Hyderabad]")'),false);
+    await fill('pickUpBranch','HYD002');
+    await text('Wallet ₹500.00');
+    assert.equal(await ev('document.querySelector("app-header .branch-wallet")?.innerText.trim()'),'Wallet ₹500.00');
+    assert.equal(await ev('document.querySelector("app-header .branch-label").innerText.trim()'),'KPHB Colony');
+    assert.equal(await ev('document.querySelectorAll(".branch-wallet").length'),1);
+    await call('Page.addScriptToEvaluateOnNewDocument',{source:'localStorage.setItem("auth-token",'+JSON.stringify(companyToken)+');localStorage.setItem("auth-user",'+JSON.stringify(JSON.stringify({role:'company_admin',accountType:'company',company:context.company}))+');'});
+    await go('/create-admin#company-team');await fill('role','admin');await fill('branchCity','Hyderabad');
+    await until('document.querySelector("#staff-main-branch")?.value==="Ameerpet"');
+    assert.deepEqual(errors,[]);console.log('PASS: City Admin defaults to the main branch, can switch within the city, and team setup auto-selects the main branch. Mock APIs only.');await call('Browser.close');
+  }else if(process.argv.includes('--pickup-wallet')){
+    context.user={role:'company_admin',name:'QA Company Admin'};
+    await call('Page.addScriptToEvaluateOnNewDocument',{source:'localStorage.setItem("auth-token","qa-session-token");localStorage.setItem("auth-user",JSON.stringify({role:"company_admin"}));'});
+    await go('/booking');
+    await until('document.querySelector("[formControlName=pickUpBranch]")?.value==="HYD001"');
+    await text('Wallet ₹170.00');
+    assert.equal(await ev('!!document.querySelector("[formControlName=toCity] option[value=Hyderabad]")'),false);
+    await fill('toCity','Vijayawada');
+    await fill('fromCity','Vijayawada');
+    await until('document.querySelector("[formControlName=pickUpBranch]")?.options.length===2');
+    await until('!document.querySelector("app-header .branch-wallet")');
+    assert.equal(await ev('document.querySelector("[formControlName=toCity]").value'),'');
+    assert.equal(await ev('!!document.querySelector("[formControlName=toCity] option[value=Vijayawada]")'),false);
+    await fill('pickUpBranch','VJA001');
+    await text('Wallet ₹0.00');
+    assert.equal(await ev('document.querySelectorAll(".branch-wallet").length'),1);
+    await go('/dispatchedreport');
+    await until('document.querySelector("[formControlName=fromCity] option[value=Hyderabad]")');
+    await fill('fromCity','Hyderabad');
+    assert.equal(await ev('!!document.querySelector("[formControlName=toCity] option[value=Hyderabad]")'),false);
+    assert.equal(await ev('!!document.querySelector("[formControlName=toCity] option[value=Vijayawada]")'),true);
+    assert.deepEqual(errors,[]);console.log('PASS: wallet follows pickup branch in the header, and To City excludes the current From City. Mock APIs only.');await call('Browser.close');
   }else if(process.argv.includes('--pickup-default')){
     await call('Page.addScriptToEvaluateOnNewDocument',{source:'localStorage.setItem("auth-token","qa-session-token");localStorage.setItem("auth-user",JSON.stringify({role:"admin"}));'});
     for(const profileFirst of [true,false]){
@@ -278,14 +414,14 @@ try{
     await ev('location.hash="company-team"');await fill('phone','90000abc00001999');assert.equal(await ev('document.querySelector("#staff-phone").value'),'9000000001');assert.equal(await ev('document.querySelector("#staff-phone").maxLength'),10);
     await ev('location.hash="company-branches"');await fill('cityId',cities[0]._id);assert.equal(await ev('document.querySelector("#branch-phone").maxLength'),10);assert.equal(await ev('document.querySelector("#branch-name").type'),'text');assert.equal(await ev('document.querySelector("#branch-address").hasAttribute("maxlength")'),false);
     for(const international of [false,true]){
-      await go('/workspace-booking');await text('Route & destination');if(international)await fill('category','international');
+      await go('/courier-booking');await text('Route & destination');if(international)await fill('category','international');
       for(const [key,value] of Object.entries({destinationCountry:international?'United Kingdom':'India',toCity:international?'London':'Delhi',destinationPostalCode:international?'SW1A1AA':'110001',receiverState:international?'London':'Delhi'}))await fill(key,value);
-      await click('Continue');
+      await click('Check coverage');
       for(const [key,value] of Object.entries({senderName:'Sender',senderAddress:'Origin road',receiverName:'Receiver',receiverAddress:'Destination road',senderMobile:international?'+442071234567':'999999999',receiverMobile:international?'+442071234568':'8888888888'}))await fill(key,value);
       if(!international){await click('Continue');await text('exactly 10 digits');await fill('senderMobile','99999abc999999999');assert.equal(await ev('document.querySelector("[formControlName=senderMobile]").value'),'9999999999');assert.equal(await ev('document.querySelector("[formControlName=senderMobile]").maxLength'),10);}
       else{assert.equal(await ev('document.querySelector("[formControlName=senderMobile]").value'),'+442071234567');assert.equal(await ev('document.querySelector("[formControlName=senderMobile]").maxLength'),16);}
       await click('Continue');await until('!document.querySelector("[formControlName=senderMobile]")');
-      if(!international){await fill('contains','Books');await click('Check coverage');await text('Choose the service');const payload=JSON.parse(requests.filter(r=>r.url==='/workspace/options'&&r.method==='POST').at(-1).body);assert.equal(payload.senderMobile,'9999999999');assert.equal(payload.receiverMobile,'8888888888');}
+      if(!international){await fill('contains','Books');await click('Check rates');await text('Choose the service');const payload=JSON.parse(requests.filter(r=>r.url==='/workspace/options'&&r.method==='POST').at(-1).body);assert.equal(payload.senderMobile,'9999999999');assert.equal(payload.receiverMobile,'8888888888');}
     }
     assert.deepEqual(errors,[]);console.log('PASS: domestic phone limits, validation and API values; dynamic non-phone fields and international numbers preserved. Mock APIs only.');await call('Browser.close');
   }else if(process.argv.includes('--cities')){
@@ -307,10 +443,16 @@ try{
     await ev('location.hash="company-branches"');await text('Branch management');assert.ok(await ev('document.documentElement.scrollWidth<=innerWidth+1'));assert.ok(['flex','inline-flex'].includes(await ev('getComputedStyle(document.querySelector(".branch-manage-footer .branch-action")).display')));await fs.writeFile(path.resolve('docs/company-branches-mobile.png'),Buffer.from((await call('Page.captureScreenshot',{format:'png'})).data,'base64'));
     assert.deepEqual(errors,[]);console.log('PASS: company cities, branch creation and edits, city-filtered assignments, styled branch management and mobile layout. Mock APIs only.');await call('Browser.close');
   }else if(process.argv.includes('--offer')){
-    await go('/workspace/subscription');await text('100 free welcome bookings');await text('1,000 bookings');await text('LIVE keys charge real money');
+    const payDisabled=()=>ev('Array.from(document.querySelectorAll("button")).find(b=>b.textContent.includes("Pay for 30 days")).disabled');
+    await go('/workspace/subscription');await text('The monthly price has not been configured.');assert.equal(await payDisabled(),true);
+    context.quota.plan.amount=250000;
+    await go('/workspace/subscription');await text('Razorpay checkout is unavailable.');assert.equal(await payDisabled(),true);
+    checkoutConfigured=true;
+    await go('/workspace/subscription');await text('Razorpay test mode');assert.equal(await payDisabled(),false);
     await call('Page.navigate',{url:'http://127.0.0.1:4280/clogin'});await text('Company login');await fill('email','company@example.test');await fill('password','password123');await click('Sign in');await text('Set up your company');
-    await ev('location.hash="company-billing"');await text('1,000 bookings');await text('100 free welcome bookings');await text('Razorpay LIVE mode: checkout will charge real money');
-    assert.deepEqual(errors,[]);console.log('PASS: 100 free welcome bookings, INR 1 / 1,000 booking offer and explicit live-payment mode on company billing screens. No payments submitted.');await call('Browser.close');
+    await ev('location.hash="company-billing"');await text('Payment history');await text('15-day free trial');await text('Razorpay test mode');assert.equal(await payDisabled(),false);
+    assert.equal(requests.filter(r=>r.url==='/billing/orders').length,0);
+    assert.deepEqual(errors,[]);console.log('PASS: monthly subscription screens show trial, price and checkout availability. Mock APIs only.');await call('Browser.close');
   }else if(process.argv.includes('--logic')){
     await call('Page.navigate',{url:'http://127.0.0.1:4280/creditvouchergenerate'});await text('Generate Credit Statement');
     await click('Load bookings');await text('QA/1002');
@@ -387,10 +529,13 @@ try{
     assert.deepEqual(errors,[]);console.log('PASS: existing /booking route, redesigned form sections, invalid preview guard, mobile width, no browser exceptions. Mock APIs only.');await call('Browser.close');process.exitCode=0;
   }else{
   if(process.argv.includes('--delhivery')){
-    await go('/workspace/services');await click('Reconnect Delhivery');await text('API token');
-    for(const [name,value] of Object.entries({apiToken:'qa-token-not-real',clientName:'QA Registered Client',sellerGst:'36ABCDE1234F1Z5',testPin:'500016'}))await ev('(()=>{const e=document.querySelector("[name='+name+']");e.value='+JSON.stringify(value)+';e.dispatchEvent(new Event("input",{bubbles:true}));})()');
+    await go('/courier-services');await click('Reconnect Delhivery');await text('API token');
+    assert.equal(await ev('location.pathname'),'/courier-services');
+    assert.ok(await ev('!!document.querySelector(".card [aria-expanded=true]")?.closest(".card")?.querySelector("[name=apiToken]")'));
+    assert.ok(!requests.some(r=>r.method==='POST'&&r.url.endsWith('/connect')));
+    for(const [name,value] of Object.entries({apiToken:'qa-token-not-real'}))await ev('(()=>{const e=document.querySelector("[name='+name+']");e.value='+JSON.stringify(value)+';e.dispatchEvent(new Event("input",{bubbles:true}));})()');
     await click('Test & save');await until('!document.querySelector("[name=apiToken]")');
-    const connected=JSON.parse(requests.find(r=>r.url==='/workspace/services/delhivery/connect'&&r.method==='POST').body);assert.equal(connected.environment,'staging');assert.equal(connected.clientName,'QA Registered Client');assert.equal(connected.password,undefined);
+    const connected=JSON.parse(requests.find(r=>r.url==='/workspace/services/delhivery/connect'&&r.method==='POST').body);assert.equal(connected.environment,'staging');assert.equal(connected.clientName,undefined);assert.equal(connected.password,undefined);
     await until('!!Array.from(document.querySelectorAll("input")).find(e=>e.placeholder==="Exact registered warehouse name")');
     await ev('(()=>{const e=Array.from(document.querySelectorAll("input")).find(e=>e.placeholder==="Exact registered warehouse name");e.value="QA Hyderabad Warehouse";e.dispatchEvent(new Event("input",{bubbles:true}));})()');await click('Save mapping');await text('Delhivery pickup mapping saved');
     assert.ok(requests.some(r=>r.method==='PATCH'&&r.url.endsWith('/courier')));assert.equal(await ev('JSON.stringify(localStorage).includes("qa-token-not-real")'),false);
@@ -398,10 +543,10 @@ try{
   for(const route of ['dashboard','company','subscription','branches','team','services','allowance','bookings','operations','reports']){await go('/workspace/'+route);assert.equal(await ev('document.querySelectorAll(".error").length'),0,'UI error on '+route);}
   await go('/workspace/services');assert.ok(await ev('Array.from(document.querySelectorAll("a")).some(a=>a.href==="https://one.delhivery.com/")'));
   for(const own of [true,false]){
-    await go('/workspace-booking');await text('Route & destination');
+    await go('/courier-booking');await text('Route & destination');
     for(const [k,v] of Object.entries({toCity:own?'Vijayawada':'Delhi',destinationPostalCode:own?'520010':'110001',receiverState:own?'Andhra Pradesh':'Delhi'}))await fill(k,v);
-    await click('Continue');for(const [k,v] of Object.entries({senderName:'Test Sender',senderMobile:'9999999999',senderAddress:'Origin road 12',receiverName:'Test Receiver',receiverMobile:'8888888888',receiverAddress:'Destination road 34'}))await fill(k,v);
-    await click('Continue');await fill('contains','Books');await fill('unitPrice','50');await fill('valueOfGoods','1000');await click('Check coverage');await text('Choose the service');await click(own?'QA Logistics':'Delhivery Surface');await click('Continue');await text('Review & confirm');
+    await click('Check coverage');for(const [k,v] of Object.entries({senderName:'Test Sender',senderMobile:'9999999999',senderAddress:'Origin road 12',receiverName:'Test Receiver',receiverMobile:'8888888888',receiverAddress:'Destination road 34'}))await fill(k,v);
+    await click('Continue');await fill('contains','Books');await fill('unitPrice','50');await fill('valueOfGoods','1000');await click('Check rates');await text('Choose the service');await click(own?'QA Logistics':'Delhivery Surface');await click('Continue');await text('Review & confirm');
     if(own)await fill('bookingType','FOC');
     else {await fill('hsCode','4901');await fill('shippingInvoice','QA-INVOICE-1');}
     await ev('document.querySelector("[formControlName=accepted]").click()');await click('Confirm booking');await text('Booking confirmed');
@@ -412,7 +557,7 @@ try{
   await fs.writeFile(path.resolve('docs/logistics-workspace.png'),Buffer.from((await call('Page.captureScreenshot',{format:'png'})).data,'base64'));
   await call('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true});
   for(const route of ['dashboard','branches','services','reports']){await go('/workspace/'+route);assert.ok(await ev('document.documentElement.scrollWidth<=innerWidth+1'),'Mobile overflow '+route);}
-  await go('/workspace-booking');await text('Route & destination');assert.ok(await ev('document.documentElement.scrollWidth<=innerWidth+1'),'Mobile booking overflow');assert.ok(await ev('document.querySelector(".layout form").getBoundingClientRect().width >= innerWidth-70'),'Mobile form should occupy the available width');
+  await go('/courier-booking');await text('Route & destination');assert.ok(await ev('document.documentElement.scrollWidth<=innerWidth+1'),'Mobile booking overflow');assert.ok(await ev('document.querySelector(".layout form").getBoundingClientRect().width >= innerWidth-70'),'Mobile form should occupy the available width');
   await fs.writeFile(path.resolve('docs/logistics-booking-mobile.png'),Buffer.from((await call('Page.captureScreenshot',{format:'png'})).data,'base64'));
   assert.deepEqual(errors,[]);console.log('PASS: 10 workspace pages, Delhivery company connection and branch mapping, wallet portal link, own FOC and Delhivery booking, stable request key, report rows and mobile layout. Mock APIs only.');
   await call('Browser.close');

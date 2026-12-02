@@ -2,7 +2,7 @@
 import dotenv from "dotenv";
 import { workspaceAuth, requireManager } from './workspace.auth.js';
 
-dotenv.config();
+dotenv.config({ path: process.env.DOTENV_CONFIG_PATH });
 
 const companyAuth = (req, res, next) => {
   // Company registration accounts and delegated Company Admin accounts share access.

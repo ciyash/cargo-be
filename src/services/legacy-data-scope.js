@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import mongoose from 'mongoose';
 import { companyAdmin } from './roles.js';
+import { bookingBranchCondition } from './booking-branch-access.js';
 
 const context = new AsyncLocalStorage();
 export const withLegacyDataScope = (user, callback) => context.run(user, async () => await callback());
@@ -15,7 +16,8 @@ export function legacyDataFilter(user, kind = 'booking', aggregate = false) {
   if (kind === 'loading') return { companyId, fromBranch: branch };
   if (kind === 'unloading') return { companyId, $or:[{branch},{unloadBranch:branch}] };
   if (kind === 'expense') return { companyId, branchId:{$in:[branch,user.branchObjectId||'__unassigned__']} };
-  return { companyId, $or: [{ pickUpBranch: branch }, { dropBranch: branch }, { unloadingBranch: branch }] };
+  const bookingBranch = bookingBranchCondition(user);
+  return { companyId, $or: [{ pickUpBranch: bookingBranch }, { dropBranch: bookingBranch }, { unloadingBranch: bookingBranch }] };
 }
 export function legacyDataScopePlugin(schema, { kind = 'booking' } = {}) {
   schema.pre(/^(find|count|distinct|update|delete|replace)/, async function () {

@@ -4,7 +4,7 @@ import { recordParcel } from "../services/parcel-workflow.js";
 import { sendError, escapeRegex, dateRange } from "../utils/api-error.js";
 import ParcelLoading from "../models/parcel.loading.model.js";
 import { Booking } from "../models/booking.model.js";
-import CFMaster from "../models/cf.master.model.js";
+import { canBookFromBranch } from '../services/booking-branch-access.js';
 const generateVocherNoUnique = () => {
   return Math.floor(100000 + Math.random() * 900000);
 };
@@ -118,6 +118,9 @@ const getBookingsBetweenDates = async (req, res) => {
     }
 
     if (pickUpBranch) {
+      if (!canBookFromBranch(req.user, pickUpBranch)) {
+        return res.status(403).json({ message: 'Select a pickup branch within your loading access' });
+      }
       filter.pickUpBranch = pickUpBranch;
     }
 

@@ -2,8 +2,9 @@ import Staff from '../models/admin.auth.model.js';
 import Branch from '../models/branch.model.js';
 import { ApiError, escapeRegex } from '../utils/api-error.js';
 import { companyAdmin, normalizeRole, staffAccessInput, hasPermission } from './roles.js';
-export function branchAssignmentFilter(companyId,branchId,branchCity){
+export function branchAssignmentFilter(companyId,branchId,branchCity,role){
   const filter={_id:branchId,companyId};
+  if(role==='admin')filter.branchType='main';
   if(branchCity!==undefined){
     if(typeof branchCity!=='string'||!branchCity.trim()||branchCity.length>100)throw new ApiError(400,'Select a valid city for the assigned branch');
     filter.city={$regex:new RegExp('^'+escapeRegex(branchCity.trim())+'$','i')};
@@ -20,7 +21,8 @@ export async function updateStaffAccess(actor,id,input,{save=true}={}) {
   const changingRole=input.role!==undefined&&normalizeRole(input.role)!==normalizeRole(target.role);
   const access=staffAccessInput({...input,permissions:input.permissions??(changingRole?undefined:target.permissions)},actor,target.role);
   const branchId=access.role==='company_admin'?null:companyAdmin(actor)?input.branchId??target.branchId:actor.branchObjectId;
-  if(access.role!=='company_admin'&&(!branchId||!await Branch.exists(branchAssignmentFilter(actor.companyId,branchId,input.branchCity))))throw new ApiError(400,'Choose a branch in the selected city belonging to this company');
+  const assignmentRole = changingRole || String(branchId) !== String(target.branchId) ? access.role : undefined;
+  if(access.role!=='company_admin'&&(!branchId||!await Branch.exists(branchAssignmentFilter(actor.companyId,branchId,input.branchCity,assignmentRole))))throw new ApiError(400,assignmentRole==='admin'?'Choose the main branch in the selected city':'Choose a branch in the selected city belonging to this company');
   Object.assign(target,access,{branchId});if(save)await target.save();return target;
 }
 

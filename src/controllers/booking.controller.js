@@ -1,14 +1,16 @@
 import { saveBillableBooking, billingStatus } from '../services/billing.js';
 import { cancelShipment, shipmentScope } from '../services/shipping.js';
+import { canBookFromBranch } from '../services/booking-branch-access.js';
 import { calculateBooking, bookingEdits } from '../services/booking-calculation.js';
 import { reportDayStart, reportDayEnd } from '../utils/report-input.js';
+import { legacyDataFilter } from '../services/legacy-data-scope.js';
 import { sendReport, sendEmptyReport, queryReportPage, sendReportPage, getReportPagination, queryGroupedReportPage, paginationMetadata } from "../utils/report-pagination.js";
 import { deliverBooking } from "../services/delivery-workflow.js";
 import { sendError } from "../utils/api-error.js";
 import { escapeRegex } from "../utils/api-error.js";
 import { nextSequence } from "../services/sequence.js";
 import { User, Booking, Delivery } from "../models/booking.model.js";
-import CFMaster from "../models/cf.master.model.js";
+import CreditParty from "../models/credit-party.model.js";
 import Company from "../models/company.model.js";
 import ParcelLoading from "../models/parcel.loading.model.js";
 import ParcelUnloading from "../models/parcel.unloading.model.js";
@@ -159,9 +161,9 @@ const createBooking = async (req, res) => {
       });
     }
 
-    const access = await billingStatus(req.user.companyId,req.body.pickUpBranch);
+    const access = await billingStatus(req.user.companyId);
     if (access.blocked) return res.status(403).json({ message: 'Company is blocked' });
-    if (!access.canBook) return res.status(402).json({ code: 'QUOTA_EXHAUSTED', message: 'Company booking quota or franchise allowance exhausted. Contact your company admin.' });
+    if (!access.canBook) return res.status(402).json({ code: 'SUBSCRIPTION_EXPIRED', message: 'Company subscription expired. Please contact your company admin to renew.' });
 
     const calculated = calculateBooking(req.body);
     // --- Input sanitization ---
@@ -223,14 +225,6 @@ const createBooking = async (req, res) => {
       });
     }
 
-    // ❌ Block if fromCity and toCity are the same (case-insensitive)
-    //    if (pickUpBranch.trim().toLowerCase() === dropBranch.trim().toLowerCase()) {
-    //   return res.status(400).json({
-    //     success: false,
-    //     message: "Pickup branch and Drop branch  be the same . Please select a different branch.",
-    //   });
-    // }
-
     if (bookingType === "credit" && (!agent || agent.trim() === "")) {
       return res.status(400).json({
         success: false,
@@ -253,8 +247,11 @@ const createBooking = async (req, res) => {
     if (!pickUpBranchdata || !dropBranchdata) {
       return res.status(404).json({ message: "Invalid branch provided" });
     }
-    if(!['company','company_admin','superadmin'].includes(req.user.role)&&req.user.branchId!==pickUpBranch)return res.status(403).json({message:'Use your assigned pickup branch'});
+    if(!canBookFromBranch(req.user, pickUpBranch)) return res.status(403).json({message:'Choose a pickup branch within your booking access'});
     if([pickUpBranchdata,dropBranchdata].some(branch=>branch.country&&branch.country.trim().toLowerCase()!=='india'))return res.status(422).json({message:'Use the international shipment form with destination and declaration details for this route'});
+    if (String(pickUpBranchdata.city || fromCity).trim().toLowerCase() === String(dropBranchdata.city || toCity).trim().toLowerCase()) {
+      return res.status(400).json({ message: 'From City and To City must be different.' });
+    }
 
     const pickUpBranchname = pickUpBranchdata.name;
     const dropBranchname = dropBranchdata.name;
@@ -336,7 +333,6 @@ const createBooking = async (req, res) => {
       toPayDeliveredAmount,
     });
 
-    if(!['company','company_admin','superadmin'].includes(req.user.role)&&req.user.branchId!==pickUpBranch)return res.status(403).json({message:'Use your assigned pickup branch'});
     const savedBooking = await saveBillableBooking(booking,req.user);
 
     // Save users
@@ -411,6 +407,11 @@ const getAllBookings = async (req, res) => {
       .json({ message: "Server Error", error: err.message });
   }
 };
+function todayBookingRange() {
+  const date = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Kolkata' }).format(new Date());
+  return { $gte: reportDayStart(date), $lte: reportDayEnd(date) };
+}
+
 const getAllBookingsPages = async (req, res) => {
   try {
     const user = req.user;
@@ -430,16 +431,9 @@ const getAllBookingsPages = async (req, res) => {
     }
 
     // 🕒 Set time range for today
-    const startOfDay = new Date();
-    startOfDay.setHours(0, 0, 0, 0);
-
-    const endOfDay = new Date();
-    endOfDay.setHours(23, 59, 59, 999);
-
-    // 📌 Base filter
-    let filter = {
+    const filter = {
       companyId,
-      createdAt: { $gte: startOfDay, $lte: endOfDay }, // today only
+      bookingDate: todayBookingRange(),
     };
 
     // 🔍 Dynamic filter based on role
@@ -471,7 +465,7 @@ const getAllBookingsPages = async (req, res) => {
       .populate("bookedBy", "name username role")
       .skip(skip)
       .limit(limit)
-      .sort({ createdAt: -1 });
+      .sort({ bookingDate: -1, _id: -1 });
 
     const nextPage = page < totalPages ? page + 1 : null;
     const prevPage = page > 1 ? page - 1 : null;
@@ -968,15 +962,9 @@ const toDayBookings = async (req, res) => {
       });
     }
 
-    const startOfDay = new Date();
-    startOfDay.setUTCHours(0, 0, 0, 0);
-
-    const endOfDay = new Date();
-    endOfDay.setUTCHours(23, 59, 59, 999);
-
-    let filter = {
+    const filter = {
       companyId,
-      bookingDate: { $gte: startOfDay, $lte: endOfDay },
+      bookingDate: todayBookingRange(),
     };
 
     // 👷 Employee: filter by branch
@@ -988,7 +976,6 @@ const toDayBookings = async (req, res) => {
         });
       }
       filter.pickUpBranch = branchId;
-      console.log(branchId);
     }
 
     // 👨‍💼 Subadmin: filter by city (fromCity === branchCity)
@@ -1072,7 +1059,7 @@ const getUsersBySearch = async (req, res) => {
     }
 
     // Step 2: If no users found, search in CFMaster (also filter by companyId if applicable)
-    const companies = await CFMaster.find({
+    const companies = await CreditParty.find({
       companyId, // Remove this line if CFMaster is global and not company-specific
       $or: [
         { name: searchRegex },
@@ -1350,11 +1337,19 @@ const parcelBookingReports = async (req, res) => {
       companyId,
     };
 
+    const { branch, dropBranch } = req.body;
+    if ((branch != null && typeof branch !== 'string') || (dropBranch != null && typeof dropBranch !== 'string')) {
+      return res.status(400).json({ success: false, message: 'Select valid report branches' });
+    }
     if (userRole === "staff") {
       query.pickUpBranch = userBranchId;
-    } else if (req.body.branch) {
-      query.pickUpBranch = req.body.branch;
+    } else if (branch) {
+      if (!canBookFromBranch(req.user, branch)) {
+        return res.status(403).json({ success: false, message: 'Pickup branch is outside your report access' });
+      }
+      query.pickUpBranch = branch;
     }
+    if (dropBranch) query.dropBranch = dropBranch;
 
     if (fromCity) query.fromCity = fromCity;
     if (toCity) query.toCity = toCity;
@@ -1798,7 +1793,6 @@ const parcelCancelReport = async (req, res) => {
     }
 
     // Debug query
-    console.log("Cancel Report Query:", query);
 
     // Fetch bookings
     const page = await queryReportPage(Booking.find(query)
@@ -4640,7 +4634,6 @@ const pendingDeliveryStockReport = async (req, res) => {
 };
 
 const pendingDeliveryLuggageReport = async (req, res) => {
-  const report = payload => sendReport(req, res, payload, 'pendingDeliveryLuggageReport');
   try {
     const companyId = req.user?.companyId;
     if (!companyId) {
@@ -4680,31 +4673,26 @@ const pendingDeliveryLuggageReport = async (req, res) => {
     if (dropBranch) query.dropBranch = dropBranch;
     if (bookingType) query.bookingType = bookingType;
 
-    const pendingDeliveries = await Booking.find(query).sort({ _id: 1 })
+    const page = await queryReportPage(Booking.find(query).sort({ _id: 1 })
       .select(
-        "grnNo unloadingDate fromCity toCity senderName senderMobile receiverName bookingType packages bookingDate grandTotal"
-      )
-      .lean();
+        "grnNo unloadingDate fromCity toCity senderName receiverMobile receiverName bookingType packages bookingDate grandTotal"
+      ), req, { grandTotalQuantity: { $sum: '$packages.quantity' }, grandTotalAmount: '$grandTotal' });
 
-    if (!pendingDeliveries.length) {
+    if (!page.totals.totalRecords) {
       return sendEmptyReport(req, res, {
         success: false,
         message: "No pending deliveries found for the given criteria",
       });
     }
 
-    let serial = 1;
-    let grandTotalQuantity = 0;
-    let grandTotalAmount = 0;
-
-    const formattedDeliveries = pendingDeliveries.map((delivery) => {
+    const formattedDeliveries = page.rows.map((delivery, index) => {
       const {
         grnNo,
         unloadingDate,
         fromCity,
         toCity,
         senderName,
-        senderMobile,
+        receiverMobile,
         receiverName,
         bookingType,
         packages,
@@ -4726,8 +4714,6 @@ const pendingDeliveryLuggageReport = async (req, res) => {
       }
 
       const totalAmount = grandTotal || 0;
-      grandTotalQuantity += totalQuantity;
-      grandTotalAmount += totalAmount;
 
       const dayDiff = bookingDate
         ? Math.floor(
@@ -4736,7 +4722,7 @@ const pendingDeliveryLuggageReport = async (req, res) => {
         : 0;
 
       return {
-        srNo: serial++,
+        srNo: (page.pagination.page - 1) * page.pagination.limit + index + 1,
         grnNo,
         receiverDate: unloadingDate
           ? new Date(unloadingDate).toLocaleDateString("en-GB")
@@ -4745,7 +4731,7 @@ const pendingDeliveryLuggageReport = async (req, res) => {
         destination: toCity,
         consignor: senderName,
         consignee: receiverName,
-        consigneeNo: senderMobile,
+        consigneeNo: receiverMobile,
         bookingType,
         dayDiff,
         ...itemNameFields,
@@ -4754,15 +4740,15 @@ const pendingDeliveryLuggageReport = async (req, res) => {
       };
     });
 
-    report({
+    return sendReportPage(res, {
       success: true,
       message: "Pending delivery luggage report generated successfully",
       data: {
         formattedDeliveries,
-        grandTotalQuantity,
-        grandTotalAmount,
+        grandTotalQuantity: page.totals.grandTotalQuantity,
+        grandTotalAmount: page.totals.grandTotalAmount,
       },
-    });
+    }, page.pagination);
   } catch (error) {
     console.error("Error generating pending delivery report:", error);
     res.status(500).json({
@@ -4774,7 +4760,6 @@ const pendingDeliveryLuggageReport = async (req, res) => {
 };
 
 const parcelReceivedStockReport = async (req, res) => {
-  const report = payload => sendReport(req, res, payload, 'parcelReceivedStockReport');
   try {
     const companyId = req.user?.companyId;
     if (!companyId) {
@@ -4804,31 +4789,7 @@ const parcelReceivedStockReport = async (req, res) => {
     const start = reportDayStart(fromDate);
     const end = reportDayEnd(toDate);
 
-    // Step 1: Get grnNo list from ParcelUnloading with companyId filter
-    const unloadingGrns = await ParcelUnloading.find({
-      companyId,
-      unloadingDate: { $gte: start, $lte: end },
-    }).sort({ _id: 1 })
-      .select("grnNo -_id")
-      .lean();
-
-    const grnNos = unloadingGrns
-      .flatMap((item) => item.grnNo)
-      .map((grn) => Number(grn))
-      .filter((grn) => !isNaN(grn));
-
-    if (!grnNos.length) {
-      return sendEmptyReport(req, res, {
-        success: false,
-        message: "No GRNs found in ParcelUnloading for given date range",
-      });
-    }
-
-    // Step 2: Build Booking Query
-    const query = {
-      companyId,
-      grnNo: { $in: grnNos },
-    };
+    const query = { companyId };
 
     if (fromCity) query.fromCity = fromCity;
     if (toCity) query.toCity = toCity;
@@ -4836,22 +4797,48 @@ const parcelReceivedStockReport = async (req, res) => {
     if (dropBranch) query.dropBranch = dropBranch;
     if (receiverName) query.receiverName = receiverName;
 
-    const bookings = await Booking.find(query).sort({ _id: 1 })
-      .select(
-        "grnNo lrNumber deliveryDate unloadingDate senderName senderMobile bookingType bookingStatus receiverName fromCity pickUpBranch packages grandTotal"
-      )
-      .lean();
-
-    if (!bookings.length) {
+    const options = getReportPagination(req);
+    const bookingMatch = Booking.find({ $and: [query, legacyDataFilter(req.user) || {}] }).cast(Booking);
+    const unloadingMatch = ParcelUnloading.find({ companyId, unloadingDate: { $gte: start, $lte: end } }).cast(ParcelUnloading);
+    const [{ rows, groups } = { rows: [], groups: [] }] = await ParcelUnloading.aggregate([
+      { $match: unloadingMatch },
+      { $unwind: '$grnNo' },
+      { $group: { _id: '$grnNo' } },
+      { $lookup: {
+        from: Booking.collection.name,
+        localField: '_id', foreignField: 'grnNo',
+        pipeline: [
+          { $match: bookingMatch },
+          { $project: {
+            grnNo: 1, lrNumber: 1, deliveryDate: 1, unloadingDate: 1, senderName: 1, senderMobile: 1,
+            bookingType: 1, bookingStatus: 1, receiverName: 1, fromCity: 1, pickUpBranch: 1,
+            totalPackages: { $size: { $ifNull: ['$packages', []] } },
+            grandTotal: { $ifNull: ['$grandTotal', 0] },
+          } },
+        ],
+        as: 'booking',
+      } },
+      { $unwind: '$booking' },
+      { $replaceWith: '$booking' },
+      { $facet: {
+        rows: [{ $sort: { _id: 1 } }, { $skip: options.skip }, { $limit: options.limit }, { $unset: ['fromCity', 'pickUpBranch'] }],
+        groups: [{ $group: {
+          _id: '$bookingType',
+          count: { $sum: 1 },
+          amount: { $sum: '$grandTotal' },
+          packages: { $sum: '$totalPackages' },
+          city: { $min: { missing: { $eq: [{ $ifNull: ['$fromCity', ''] }, ''] }, id: '$_id', value: '$fromCity' } },
+          branch: { $min: { missing: { $eq: [{ $ifNull: ['$pickUpBranch', ''] }, ''] }, id: '$_id', value: '$pickUpBranch' } },
+        } }],
+      } },
+    ]);
+    const totalRecords = groups.reduce((total, group) => total + group.count, 0);
+    if (!totalRecords) {
       return sendEmptyReport(req, res, {
         success: false,
         message: "No bookings found for the given criteria",
       });
     }
-
-    let totalGrandTotal = 0;
-    let grandTotalPackages = 0;
-    const updatedDeliveries = [];
 
     const bookingTypeSummary = {
       paid: {
@@ -4866,56 +4853,19 @@ const parcelReceivedStockReport = async (req, res) => {
       },
     };
 
-    let finalTotalToPay = 0;
-    let finalTotalPaid = 0;
-
-    for (const delivery of bookings) {
-      const grandTotal = delivery.grandTotal || 0; // ✅ FIXED
-      const totalPackages = delivery.packages?.length || 0;
-
-      totalGrandTotal += grandTotal;
-      grandTotalPackages += totalPackages;
-
-      updatedDeliveries.push({
-        _id: delivery._id,
-        grnNo: delivery.grnNo,
-        lrNumber: delivery.lrNumber,
-        bookingType: delivery.bookingType,
-        senderName: delivery.senderName,
-        senderMobile: delivery.senderMobile,
-        receiverName: delivery.receiverName,
-        bookingStatus: delivery.bookingStatus,
-        unloadingDate: delivery.unloadingDate,
-        deliveryDate: delivery.deliveryDate,
-        totalPackages,
-        grandTotal,
-      });
-
-      const type = delivery.bookingType;
-
-      if (bookingTypeSummary[type]) {
-        if (!bookingTypeSummary[type].fromCity) {
-          bookingTypeSummary[type].fromCity = delivery.fromCity || "";
-        }
-        if (!bookingTypeSummary[type].pickupBranchName) {
-          bookingTypeSummary[type].pickupBranchName =
-            delivery.pickUpBranch || "";
-        }
-        bookingTypeSummary[type].totalAmount += grandTotal;
-      }
-
-      if (type === "toPay") finalTotalToPay += grandTotal;
-      if (type === "paid") finalTotalPaid += grandTotal;
+    for (const { _id: type, city, branch, amount } of groups) {
+      if (!Object.hasOwn(bookingTypeSummary, type)) continue;
+      bookingTypeSummary[type] = { fromCity: city?.value || '', pickupBranchName: branch?.value || '', totalAmount: amount };
     }
 
-    return report({
-      data: updatedDeliveries,
-      totalGrandTotal,
-      grandTotalPackages,
+    return sendReportPage(res, {
+      data: rows,
+      totalGrandTotal: groups.reduce((total, group) => total + group.amount, 0),
+      grandTotalPackages: groups.reduce((total, group) => total + group.packages, 0),
       bookingTypeSummary,
-      finalTotalToPay,
-      finalTotalPaid,
-    });
+      finalTotalToPay: bookingTypeSummary.toPay.totalAmount,
+      finalTotalPaid: bookingTypeSummary.paid.totalAmount,
+    }, paginationMetadata(options, totalRecords, rows.length));
   } catch (error) {
     console.error("Error in parcelReceivedStockReport:", error);
     return res.status(500).json({
@@ -4927,7 +4877,6 @@ const parcelReceivedStockReport = async (req, res) => {
 };
 
 const deliveredStockReport = async (req, res) => {
-  const report = payload => sendReport(req, res, payload, 'deliveredStockReport');
   try {
     const companyId = req.user?.companyId;
     if (!companyId) {
@@ -4961,25 +4910,39 @@ const deliveredStockReport = async (req, res) => {
     if (pickUpBranch) query.pickUpBranch = pickUpBranch;
     if (dropBranch) query.dropBranch = dropBranch;
 
-    const stockReport = await Booking.find(query).sort({ _id: 1 })
-      .select(
-        "grnNo lrNumber deliveryEmployee grandTotal fromCity pickUpBranchname senderName senderMobile bookingType receiverName packages.packageType packages.quantity packages.totalPrice parcelGstAmount serviceCharges hamaliCharges doorDeliveryCharges doorPickupCharges toPayDeliveredAmount toPayDeliveryAmount"
-      )
-      .lean();
-
-    if (!stockReport.length) {
+    const options = getReportPagination(req);
+    const match = Booking.find(query).cast(Booking);
+    const typeFilter = /^paid$|^topay$|^credit$|^foc$/i;
+    const [stockReport, groups] = await Promise.all([
+      Booking.find({ $and: [match, { bookingType: typeFilter }] }).sort({ _id: 1 })
+        .skip(options.skip).limit(options.limit)
+        .select('lrNumber deliveryEmployee grandTotal fromCity pickUpBranchname senderName bookingType receiverName packages.packageType packages.quantity')
+        .lean(),
+      Booking.aggregate([{ $match: match }, { $group: {
+        _id: { $toLower: { $ifNull: ['$bookingType', ''] } },
+        count: { $sum: 1 },
+        packages: { $sum: { $sum: '$packages.quantity' } },
+        freight: { $sum: { $sum: '$packages.totalPrice' } },
+        gst: { $sum: '$parcelGstAmount' },
+        otherCharges: { $sum: { $add: [
+          { $ifNull: ['$serviceCharges', 0] }, { $ifNull: ['$hamaliCharges', 0] }, { $ifNull: ['$doorPickupCharges', 0] },
+        ] } },
+        doorDeliveryCharges: { $sum: '$doorDeliveryCharges' },
+        netAmount: { $sum: '$grandTotal' },
+      } }]),
+    ]);
+    if (!groups.length) {
       return sendEmptyReport(req, res, {
         success: false,
         message: "No stock found for the given criteria",
       });
     }
 
-    let totalPackagesSum = 0;
-    let totalFreight = 0;
-    let totalGST = 0;
-    let totalOtherCharges = 0;
-    let totalDeliveryCharges = 0;
-    let totalNetAmount = 0;
+    const summary = {
+      totalPackages: 0, totalFreight: 0, totalGST: 0,
+      totalOtherCharges: 0, totalDeliveryCharges: 0, totalNetAmount: 0,
+    };
+    const labels = new Map([['paid', 'Paid'], ['topay', 'ToPay'], ['credit', 'Credit'], ['foc', 'FOC']]);
 
     const bookingTypeSummary = {
       Paid: {
@@ -5009,8 +4972,22 @@ const deliveredStockReport = async (req, res) => {
       FOC: { freight: 0, gst: 0, otherCharges: 0, doorDeliveryCharges: 0, credit: 0, netAmount: 0 },
     };
 
-    const updatedDeliveries = stockReport
-      .map((delivery, index) => {
+    let totalRecords = 0;
+    for (const group of groups) {
+      summary.totalPackages += group.packages;
+      summary.totalFreight += group.freight;
+      summary.totalGST += group.gst;
+      summary.totalOtherCharges += group.otherCharges;
+      summary.totalDeliveryCharges += group.doorDeliveryCharges;
+      summary.totalNetAmount += group.netAmount;
+      const label = labels.get(group._id);
+      if (!label) continue;
+      totalRecords += group.count;
+      const { freight, gst, otherCharges, doorDeliveryCharges, netAmount } = group;
+      bookingTypeSummary[label] = { freight, gst, otherCharges, doorDeliveryCharges, credit: label === 'Credit' ? netAmount : 0, netAmount };
+    }
+
+    const updatedDeliveries = stockReport.map((delivery, index) => {
         const {
           lrNumber,
           deliveryEmployee,
@@ -5021,87 +4998,38 @@ const deliveredStockReport = async (req, res) => {
           bookingType,
           receiverName,
           packages = [],
-          parcelGstAmount = 0,
-          serviceCharges = 0,
-          hamaliCharges = 0,
-          doorDeliveryCharges = 0,
-          doorPickupCharges = 0,
-          toPayDeliveredAmount = 0,
-          toPayDeliveryAmount = 0,
         } = delivery;
 
         const pkgCount = packages.reduce(
           (sum, pkg) => sum + (pkg.quantity || 0),
           0
         );
-        const freight = packages.reduce(
-          (sum, pkg) => sum + (pkg.totalPrice || 0),
-          0
-        );
-        const otherCharges = serviceCharges + hamaliCharges + doorPickupCharges;
-
-        // ✅ Net amount includes Paid + ToPayDeliveredAmount + ToPayDeliveryAmount
-        const netAmount = grandTotal;
-
-        totalPackagesSum += pkgCount;
-        totalFreight += freight;
-        totalGST += parcelGstAmount;
-        totalOtherCharges += otherCharges;
-        totalDeliveryCharges += doorDeliveryCharges || 0;
-        totalNetAmount += netAmount;
-
-        let normalizedType = (bookingType || "").toLowerCase();
-        if (normalizedType === "paid") normalizedType = "Paid";
-        else if (normalizedType === "topay" || normalizedType === "toPay")
-          normalizedType = "ToPay";
-        else if (normalizedType === "credit") normalizedType = "Credit";
-        else if (normalizedType === "foc") normalizedType = "FOC";
-        else return null;
-
-        bookingTypeSummary[normalizedType].freight += freight;
-        bookingTypeSummary[normalizedType].gst += parcelGstAmount;
-        bookingTypeSummary[normalizedType].otherCharges += otherCharges;
-        bookingTypeSummary[normalizedType].doorDeliveryCharges +=
-          doorDeliveryCharges || 0;
-        bookingTypeSummary[normalizedType].credit +=
-          normalizedType === "Credit" ? grandTotal : 0;
-        bookingTypeSummary[normalizedType].netAmount += netAmount;
-
         const parcelItems = packages
           .map((pkg) => `${pkg.quantity || 0}-${pkg.packageType || ""}`)
           .join(", ");
 
         return {
-          SrNo: index + 1,
+          SrNo: options.skip + index + 1,
           WBNo: lrNumber,
           SourceSubregion: `${fromCity} (${pickUpBranchname})`,
           ReceivedBy: deliveryEmployee,
           Consigner: senderName,
           Consignee: receiverName,
-          WBType: normalizedType,
+          WBType: labels.get(bookingType.toLowerCase()),
           ParcelItem: parcelItems,
           Pkgs: pkgCount,
-          Amount: netAmount,
+          Amount: grandTotal,
         };
-      })
-      .filter(Boolean);
+    });
 
-    return report({
+    return sendReportPage(res, {
       success: true,
       message: "Delivered stock report generated successfully",
       data: {
         deliveries: updatedDeliveries,
-        summary: {
-          totalPackages: totalPackagesSum,
-          totalFreight,
-          totalGST,
-          totalOtherCharges,
-          totalDeliveryCharges,
-          totalNetAmount,
-          bookingTypeSummary,
-        },
+        summary: { ...summary, bookingTypeSummary },
       },
-    });
+    }, paginationMetadata(options, totalRecords, updatedDeliveries.length));
   } catch (error) {
     console.error("Error in deliveredStockReport:", error);
     return res.status(500).json({
@@ -5113,7 +5041,6 @@ const deliveredStockReport = async (req, res) => {
 };
 
 const pendingDispatchStockReport = async (req, res) => {
-  const report = payload => sendReport(req, res, payload, 'pendingDispatchStockReport');
   try {
     const companyId = req.user?.companyId;
     if (!companyId) {
@@ -5143,6 +5070,9 @@ const pendingDispatchStockReport = async (req, res) => {
     let query = {
       companyId,
       bookingDate: { $gte: start, $lte: end },
+      bookingStatus: 0,
+      fulfilment: { $ne: 'external' },
+      confirmationStatus: { $nin: ['pending', 'failed'] },
     };
 
     if (fromCity && fromCity !== "all") query.fromCity = fromCity;
@@ -5150,54 +5080,30 @@ const pendingDispatchStockReport = async (req, res) => {
     if (pickUpBranch && pickUpBranch !== "all")
       query.pickUpBranch = pickUpBranch;
 
-    const dispatchReport = await Booking.find(query).sort({ _id: 1 })
-      .select(
-        "_id grnNo lrNumber totalPackages fromCity receiptNo bookingDate pickUpBranchname toCity deliveryEmployee vehicalNumber senderName bookingStatus receiverMobile bookingType receiverName hamaliCharge grandTotal packages"
-      )
-      .lean();
-
-    if (!dispatchReport.length) {
+    const match = Booking.find(query).cast(Booking);
+    const options = getReportPagination(req);
+    const [dispatchReport, groups] = await Promise.all([
+      Booking.find(match).sort({ _id: 1 }).skip(options.skip).limit(options.limit)
+        .select('lrNumber totalPackages receiptNo bookingDate pickUpBranchname toCity senderName receiverMobile bookingType receiverName grandTotal').lean(),
+      Booking.aggregate([{ $match: match }, { $group: {
+        _id: { $toLower: { $ifNull: ['$bookingType', 'other'] } },
+        count: { $sum: 1 },
+        packages: { $sum: '$totalPackages' },
+        weight: { $sum: { $sum: '$packages.weight' } },
+        amount: { $sum: '$grandTotal' },
+      } }]),
+    ]);
+    const totalRecords = groups.reduce((total, group) => total + group.count, 0);
+    if (!totalRecords) {
       return sendEmptyReport(req, res, {
         success: false,
         message: "No pending deliveries found for the given criteria",
       });
     }
 
-    const bookingTypeData = {
-      foc: [],
-      paid: [],
-      toPay: [],
-      credit: [],
-      freeSample: [],
-      other: [],
-    };
-
-    const bookings = [];
-    let allTotalPackages = 0;
-    let allTotalWeight = 0;
-    let totalGrandTotalAmount = 0;
-
-    for (const item of dispatchReport) {
-      const weight =
-        item.packages?.reduce((sum, pkg) => sum + (pkg.weight || 0), 0) || 0;
-      allTotalPackages += item.totalPackages || 0;
-      allTotalWeight += weight;
-      totalGrandTotalAmount += item.grandTotal || 0;
-
+    const bookings = dispatchReport.map(item => {
       const bookingType = (item.bookingType || "other").toLowerCase();
-      const bookingRow = {
-        lrNumber: item.lrNumber,
-        totalWeight: weight,
-        grandTotal: item.grandTotal || 0,
-      };
-
-      if (bookingTypeData[bookingType]) {
-        bookingTypeData[bookingType].push(bookingRow);
-      } else {
-        bookingTypeData.other.push(bookingRow);
-      }
-
-      bookings.push({
+      return {
         wbNo: item.lrNumber,
         pkgs: item.totalPackages || 0,
         destination: item.toCity,
@@ -5215,42 +5121,27 @@ const pendingDispatchStockReport = async (req, res) => {
             (new Date() - new Date(item.bookingDate)) / (1000 * 60 * 60 * 24)
           )
         ),
-      });
+      };
+    });
+    const summary = Object.fromEntries(['foc', 'paid', 'toPay', 'credit', 'freeSample', 'other'].map(type => [
+      type, { noa: 0, totalLR: 0, actualWeight: 0, chargeWeight: 0, totalAmount: 0 },
+    ]));
+    for (const group of groups) {
+      const type = { topay: 'toPay', freesample: 'freeSample' }[group._id] || group._id;
+      const row = Object.hasOwn(summary, type) ? summary[type] : summary.other;
+      row.noa += group.count;
+      row.totalLR += group.count;
+      row.actualWeight += group.weight;
+      row.totalAmount += group.amount;
     }
 
-    const bookingSummary = Object.entries(bookingTypeData).reduce(
-      (acc, [type, entries]) => {
-        const noa = entries.length; // Number of arrivals?
-        const totalLR = noa; // Same as noa? Adjust if needed.
-        const actualWeight = entries.reduce(
-          (sum, e) => sum + (e.totalWeight || 0),
-          0
-        );
-        const chargeWeight = 0; // TODO: implement if charge weight calculation is needed
-        const totalAmount = entries.reduce(
-          (sum, e) => sum + (e.grandTotal || 0),
-          0
-        );
-
-        acc[type] = {
-          noa,
-          totalLR,
-          actualWeight,
-          chargeWeight,
-          totalAmount,
-        };
-        return acc;
-      },
-      {}
-    );
-
-    return report({
+    return sendReportPage(res, {
       bookings,
-      summary: bookingSummary,
-      allTotalPackages,
-      allTotalWeight,
-      totalGrandTotalAmount,
-    });
+      summary,
+      allTotalPackages: groups.reduce((total, group) => total + group.packages, 0),
+      allTotalWeight: groups.reduce((total, group) => total + group.weight, 0),
+      totalGrandTotalAmount: groups.reduce((total, group) => total + group.amount, 0),
+    }, paginationMetadata(options, totalRecords, bookings.length));
   } catch (error) {
     console.error("Error in pendingDispatchStockReport:", error);
     return res.status(500).json({
@@ -5262,7 +5153,6 @@ const pendingDispatchStockReport = async (req, res) => {
 };
 
 const dispatchedMemoReport = async (req, res) => {
-  const report = payload => sendReport(req, res, payload, 'dispatchedMemoReport');
   try {
     const companyId = req.user?.companyId;
     if (!companyId) {
@@ -5319,11 +5209,41 @@ const dispatchedMemoReport = async (req, res) => {
     if (vehicalNumber && vehicalNumber !== "all")
       query.vehicalNumber = vehicalNumber;
 
-    const stockReport = await Booking.find(query).sort({ _id: 1 })
-      .select(
-        "_id grnNo lrNumber vehicalNumber toCity serviceCharge hamaliCharge grandTotal senderName receiverName senderMobile loadingDate bookingDate bookingType packages.packageType packages.quantity totalPackages parcelGstAmount"
-      )
-      .lean();
+    const types = ['paid', 'toPay', 'credit'];
+    const normalizeType = { $let: {
+      vars: { type: { $toLower: { $ifNull: ['$bookingType', ''] } } },
+      in: { $cond: [{ $in: ['$$type', ['topay', 'to pay']] }, 'toPay', '$$type'] },
+    } };
+    const match = Booking.find(query).cast(Booking);
+    const options = getReportPagination(req);
+    const [stockReport, groups] = await Promise.all([
+      Booking.aggregate([
+        { $match: match },
+        { $set: { reportOrder: { $indexOfArray: [types, normalizeType] } } },
+        { $match: { reportOrder: { $gte: 0 } } },
+        { $sort: { reportOrder: 1, _id: 1 } },
+        { $skip: options.skip }, { $limit: options.limit },
+        { $project: {
+          grnNo: 1, lrNumber: 1, vehicalNumber: 1, toCity: 1, serviceCharges: 1, hamaliCharges: 1,
+          serviceCharge: 1, hamaliCharge: 1, grandTotal: 1, senderName: 1, receiverName: 1, senderMobile: 1,
+          loadingDate: 1, bookingDate: 1, bookingType: 1, 'packages.packageType': 1, 'packages.quantity': 1,
+          totalPackages: 1, parcelGstAmount: 1, reportOrder: 1,
+        } },
+      ]),
+      Booking.aggregate([
+        { $match: match }, { $sort: { _id: 1 } },
+        { $group: {
+          _id: { type: normalizeType, city: { $cond: [{ $in: ['$toCity', ['', null]] }, 'Unknown', { $ifNull: ['$toCity', 'Unknown'] }] } },
+          firstId: { $first: '$_id' },
+          count: { $sum: 1 },
+          quantity: { $sum: { $cond: [{ $in: [{ $ifNull: ['$totalPackages', 0] }, [0, null]] }, 1, '$totalPackages'] } },
+          amount: { $sum: '$grandTotal' },
+          service: { $sum: { $ifNull: ['$serviceCharges', '$serviceCharge', 0] } },
+          hamali: { $sum: { $ifNull: ['$hamaliCharges', '$hamaliCharge', 0] } },
+        } },
+        { $sort: { firstId: 1 } },
+      ]),
+    ]);
 
     // Totals by booking type
     const totals = {
@@ -5338,58 +5258,38 @@ const dispatchedMemoReport = async (req, res) => {
       credit: [],
     };
 
-    const cityWise = {}; // cityName -> totals by type
+    const cityWise = new Map();
 
     for (const item of stockReport) {
-      const type = (item.bookingType || "other").toLowerCase();
-      const city = item.toCity || "Unknown";
-
-      // Ensure numeric values
-      item.serviceCharge = Number(item.serviceCharge) || 0;
-      item.hamaliCharge = Number(item.hamaliCharge) || 0;
-      const totalAmount = Number(item.grandTotal) || 0;
-      const qty = Number(item.totalPackages) || 1;
-
-      // Initialize city if missing
-      if (!cityWise[city]) {
-        cityWise[city] = {
+      const type = types[item.reportOrder];
+      delete item.reportOrder;
+      item.serviceCharge = Number(item.serviceCharges ?? item.serviceCharge) || 0;
+      item.hamaliCharge = Number(item.hamaliCharges ?? item.hamaliCharge) || 0;
+      groupedData[type].push(item);
+    }
+    let totalRecords = 0;
+    for (const { _id: { type, city }, count, quantity, amount, service, hamali } of groups) {
+      if (!cityWise.has(city)) {
+        cityWise.set(city, {
           paidQty: 0,
           paidAmount: 0,
           toPayQty: 0,
           toPayAmount: 0,
           creditQty: 0,
           creditAmount: 0,
-        };
+        });
       }
-
-      if (type === "paid") {
-        groupedData.paid.push(item);
-        totals.paid.grandTotal += totalAmount;
-        totals.paid.serviceCharge += item.serviceCharge;
-        totals.paid.hamaliCharge += item.hamaliCharge;
-
-        cityWise[city].paidQty += qty;
-        cityWise[city].paidAmount += totalAmount;
-      } else if (type === "topay" || type === "to pay") {
-        groupedData.toPay.push(item);
-        totals.toPay.grandTotal += totalAmount;
-        totals.toPay.serviceCharge += item.serviceCharge;
-        totals.toPay.hamaliCharge += item.hamaliCharge;
-
-        cityWise[city].toPayQty += qty;
-        cityWise[city].toPayAmount += totalAmount;
-      } else if (type === "credit") {
-        groupedData.credit.push(item);
-        totals.credit.grandTotal += totalAmount;
-        totals.credit.serviceCharge += item.serviceCharge;
-        totals.credit.hamaliCharge += item.hamaliCharge;
-
-        cityWise[city].creditQty += qty;
-        cityWise[city].creditAmount += totalAmount;
-      }
+      if (!types.includes(type)) continue;
+      totalRecords += count;
+      totals[type].grandTotal += amount;
+      totals[type].serviceCharge += service;
+      totals[type].hamaliCharge += hamali;
+      const cityTotals = cityWise.get(city);
+      cityTotals[type + 'Qty'] += quantity;
+      cityTotals[type + 'Amount'] += amount;
     }
 
-    const cityWiseArray = Object.entries(cityWise).map(
+    const cityWiseArray = [...cityWise].map(
       ([city, values], index) => ({
         srNo: index + 1,
         cityName: city,
@@ -5402,7 +5302,7 @@ const dispatchedMemoReport = async (req, res) => {
       })
     );
 
-    return report({
+    return sendReportPage(res, {
       success: true,
       message: "Dispatched memo report generated successfully",
       data: groupedData,
@@ -5410,7 +5310,7 @@ const dispatchedMemoReport = async (req, res) => {
       totalToPay: totals.toPay,
       totalCredit: totals.credit,
       cityWiseDetails: cityWiseArray,
-    });
+    }, paginationMetadata(options, totalRecords, stockReport.length));
   } catch (error) {
     console.error("Error in dispatchedMemoReport:", error);
     return res.status(500).json({
@@ -5922,11 +5822,11 @@ const acPartyAccount = async (req, res) => {
     }
 
     // Step 2: Get valid senderNames from CFMaster (optionally filter by companyId)
-    const cfMasters = await CFMaster.find(
+    const creditParties = await CreditParty.find(
       { companyId }, // Optional: only if CFMaster has companyId field
       { name: 1, _id: 0 }
     );
-    const validSenderNames = new Set(cfMasters.map((cf) => cf.name));
+    const validSenderNames = new Set(creditParties.map((cf) => cf.name));
 
     // Step 3: Filter bookings by valid senderNames from CFMaster
     const filtered = bookings.filter((b) =>
@@ -5936,7 +5836,7 @@ const acPartyAccount = async (req, res) => {
     if (filtered.length === 0) {
       return sendEmptyReport(req, res, {
         success: true,
-        message: "No matching senderName found in CFMaster for this date.",
+        message: "No bookings match a credit party for this date.",
       });
     }
 

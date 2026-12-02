@@ -29,7 +29,6 @@ const adminSchema = new mongoose.Schema(
     },
     roleVersion: {type:Number,default:2},
     isBlocked: {type:Boolean,default:false},
-    isBlocked: {type:Boolean,default:false},
     address: { type: String },
     ipAddress: { type: String },
     username: { type: String },

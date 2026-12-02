@@ -22,12 +22,13 @@ const bookingSchema = new mongoose.Schema(
     confirmationStatus: { type: String, enum: ['pending', 'confirmed', 'failed', 'cancelled'], default: 'confirmed' },
     pickupCountry: String, destinationCountry: String, pickupPostalCode: String, destinationPostalCode: String,
     shipmentStage: String,
-    international: { purpose: String, hsCode: String, invoice: String, duties: String, currency: { type: String, default: 'INR' }, documents: [{ name: String, mime: String, data: String }] },
+    international: { purpose: String, hsCode: String, invoice: String, duties: String, currency: { type: String, default: 'INR' }, documents: [{ name: String, mime: String, data: { type: String, select: false } }] },
     provider: {
       key: String, orderId: String, shipmentId: String, awb: String, courierId: String,
       courierName: String, status: String, statusCode: Number, labelUrl: String,
       lastSyncedAt: Date, pickedUp: { type: Boolean, default: false },
       cancelPending: { type: Boolean, default: false }, error: String,
+      submissionState: { type: String, enum: ['ready', 'started'] },
       environment:{type:String,enum:['staging','production']},pickupLocation:String,pickupRequestId:String,pickupRequestedAt:Date,
       quotedAmount:Number,quoteIsEstimate:Boolean,quotedWeightGrams:Number,quotedAt:Date,
     },
@@ -205,6 +206,7 @@ const deliverySchema = new mongoose.Schema({
 
 bookingSchema.plugin(legacyDataScopePlugin);
 deliverySchema.plugin(legacyDataScopePlugin, { kind: 'delivery' });
+
 const User = mongoose.model("User", userSchema);
 const Booking = mongoose.model("Booking", bookingSchema);
 const Delivery = mongoose.model("Delivery", deliverySchema);

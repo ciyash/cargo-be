@@ -6,11 +6,11 @@ import Admin from '../models/admin.auth.model.js';
 import nodemailer from "nodemailer";
 import dotenv from "dotenv";
 import { normalizeRole, roleLabel, permissionsFor, companyAdmin, staffAccessInput } from '../services/roles.js';
-import { sendError } from '../utils/api-error.js';
+import { escapeRegex, sendError } from '../utils/api-error.js';
 import { updateStaffAccess, branchAssignmentFilter, setStaffBlocked } from '../services/staff-access.js';
 
 
-dotenv.config();
+dotenv.config({ path: process.env.DOTENV_CONFIG_PATH });
 
 const generateAdminUniqueId = () => Math.floor(100000 + Math.random() * 900000).toString();
 
@@ -138,7 +138,7 @@ const signup = async (req, res) => {
 
     const finalBranchId = role==='company_admin' ? null : companyAdmin(req.user)?branchId:req.user.branchObjectId;
     if(!companyAdmin(req.user)&&branchId&&String(branchId)!==String(finalBranchId))return res.status(403).json({message:'Use your assigned branch'});
-    if (finalBranchId && !await Branch.exists(branchAssignmentFilter(companyId,finalBranchId,req.body.branchCity))) return res.status(400).json({ message: 'Choose a branch in the selected city belonging to this company' });
+    if (finalBranchId && !await Branch.exists(branchAssignmentFilter(companyId,finalBranchId,req.body.branchCity,role))) return res.status(400).json({ message: role === 'admin' ? 'Choose the main branch in the selected city' : 'Choose a branch in the selected city belonging to this company' });
 
     const newAdmin = new Admin({
       companyId,
@@ -168,25 +168,32 @@ const signup = async (req, res) => {
 
 
 
+export function teamLoginIdentity(identifier) {
+  if (typeof identifier !== 'string') return null;
+  const value = identifier.trim();
+  if (/^\d{10}$/.test(value)) return { phone: value };
+  if (value.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) {
+    return { email: value };
+  }
+  return null;
+}
+
 const login = async (req, res) => {
   try {
     if (req.body.companyId !== undefined && (typeof req.body.companyId !== 'string' || !/^[a-f0-9]{24}$/i.test(req.body.companyId))) return res.status(400).json({ message: 'Invalid company login link' });
     const { identifier, password } = req.body;
 
-    if (typeof identifier!=='string' || !identifier.trim() || typeof password!=='string' || !password || password.length>1024) {
+    const identity = teamLoginIdentity(identifier);
+    if (!identity || typeof password!=='string' || !password || password.length>1024) {
       return res.status(400).json({
-        message: "Email, Phone, or Username, and password are required"
+        message: "Enter your email or 10-digit mobile number and password"
       });
     }
 
     // Find the subadmin and populate branch + company
     const subadmin = await Admin.findOne({
       ...(req.body.companyId ? { companyId: req.body.companyId } : {}),
-      $or: [
-        { email: identifier },
-        { phone: identifier },
-        { username: identifier }
-      ]
+      ...(identity.email ? { email: new RegExp(`^${escapeRegex(identity.email)}$`, 'i') } : identity),
     })
     .populate({
       path: "branchId",
@@ -223,7 +230,6 @@ const login = async (req, res) => {
 
     const tokenPayload = {
       roleVersion: 2,
-      roleVersion: 2,
       subadminUniqueId: subadmin.subadminUniqueId,
       id: subadmin._id,
       role: normalizeRole(subadmin.role),
@@ -250,7 +256,6 @@ const login = async (req, res) => {
 
     res.status(200).json({
       message: "Login successful",
-      roleVersion: 2,
       roleVersion: 2,
       accountType: 'staff',
       token,
@@ -308,7 +313,7 @@ const changeAdminPassword = async (req, res) => {
     res.status(500).json({ error: error.message });
   }
 };
-
+     
 
 const getAdminById = async (req, res) => {
   try {

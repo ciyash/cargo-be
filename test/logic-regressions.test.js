@@ -13,10 +13,10 @@ import CFVoucher from "../src/models/cf.voucher.generate.model.js";
 import { QuotaEvent, CourierConnection } from "../src/models/logistics.model.js";
 import { Expense } from "../src/models/expensive.model.js";
 import { createVouchers, reverseStatementBooking } from "../src/services/voucher-workflow.js";
-import { branchMovements } from "../src/services/branch-balance.js";
+import { branchMovements, companyDailyAccounts } from "../src/services/branch-balance.js";
 import { encryptCredentials } from "../src/services/couriers.js";
 import { delhiveryRequest } from '../src/services/delhivery.js';
-import { createShipment, ownOperation } from "../src/services/shipping.js";
+import { createShipment, ownOperation, shippingOptions } from "../src/services/shipping.js";
 import bookingController from "../src/controllers/booking.controller.js";
 
 const companyId='507f1f77bcf86cd799439011', id='507f1f77bcf86cd799439012', branchId='507f1f77bcf86cd799439021';
@@ -84,15 +84,20 @@ test('historical statement visibility resolves all GRNs under the same company a
 });
 
 test('legacy create controller saves recomputed paid freight and zero FOC',async t=>{
-  t.mock.method(Company,'findById',()=>query({_id:companyId,bookingQuota:{purchased:10000,used:0,held:0},isBlocked:false,operatingCategories:'both'}));
+  t.mock.method(Company,'findById',()=>query({_id:companyId,createdAt:new Date(),isBlocked:false,operatingCategories:'both'}));
   t.mock.method(Company,'updateOne',async()=>({matchedCount:1}));
-  t.mock.method(Branch,'findOne',filter=>query({_id:branchId,companyId,name:'Origin',branchUniqueId:filter.branchUniqueId||'ORIGIN',ownershipType:'own',city:'Hyderabad',location:'Main'}));
+  t.mock.method(Branch,'findOne',filter=>query({_id:branchId,companyId,name:'Origin',branchUniqueId:filter.branchUniqueId||'ORIGIN',ownershipType:'own',city:filter.branchUniqueId==='DEST'?'Vijayawada':'Hyderabad',location:'Main',walletBalancePaise:21300}));
   t.mock.method(Booking,'findOne',()=>query(null));let sequence=1000;t.mock.method(Counter,'findOneAndUpdate',async()=>({value:++sequence}));
   t.mock.method(mongoose,'startSession',async()=>session);t.mock.method(QuotaEvent,'create',async rows=>rows);t.mock.method(User,'findOne',async()=>({_id:id}));
   const saved=[];t.mock.method(Booking.prototype,'save',async function(){saved.push(this.toObject());return this;});
   const body={...input(),fromCity:'Hyderabad',toCity:'Vijayawada',pickUpBranch:'ORIGIN',dropBranch:'DEST',senderName:'Sender',senderMobile:'9999999999',receiverName:'Receiver',receiverMobile:'8888888888'};
   for(const bookingType of ['paid','FOC']){const res=response();await bookingController.createBooking({user:admin,body:{...body,bookingType}},res);assert.equal(res.code,201,JSON.stringify(res.body));}
   assert.equal(saved[0].grandTotal,213);assert.equal(saved[0].toPayDeliveredAmount,213);assert.equal(saved[1].grandTotal,0);assert.equal(saved[1].toPayDeliveredAmount,0);
+  const sameCity = response();
+  await bookingController.createBooking({user:admin,body:{...body,bookingType:'paid',dropBranch:'OTHER-HYD'}},sameCity);
+  assert.equal(sameCity.code,400);
+  assert.match(sameCity.body.message,/From City and To City must be different/);
+  assert.equal(saved.length,2);
 });
 
 test('credit statements reject cancelled, pending, noncredit and other-origin bookings',async t=>{
@@ -133,6 +138,32 @@ test('branch balances use prepaid receipts, delivered To Pay and dated cancellat
   assert.equal(result.income,120);assert.equal(result.expenses,20);assert.equal(seen[0].bookingType,'paid');assert.equal(seen[1].bookingStatus,5);assert.equal(seen[1].cancelDate,range);
 });
 
+test('daily company accounts use company-wide cash receipts less expenses and refunds', async t => {
+  const id = new mongoose.Types.ObjectId(companyId);
+  const range = { $gte: new Date('2026-11-29T18:30:00Z'), $lt: new Date('2026-11-30T18:30:00Z') };
+  t.mock.method(Booking, 'aggregate', async ([{ $match }]) => {
+    assert.equal($match.companyId, id);
+    assert.equal($match.bookingType, 'paid');
+    assert.equal($match.pickUpBranch, undefined);
+    assert.equal($match.bookingDate ?? $match.cancelDate, range);
+    return [{ total: $match.cancelDate ? 25 : 100 }];
+  });
+  t.mock.method(Delivery, 'aggregate', async ([{ $match }]) => {
+    assert.equal($match.companyId, id);
+    assert.equal($match.bookingType, 'toPay');
+    assert.equal($match.deliveryDate, range);
+    return [{ total: 20 }];
+  });
+  t.mock.method(Expense, 'aggregate', async ([{ $match }]) => {
+    assert.deepEqual($match, { companyId: id, expenseDate: range });
+    return [{ total: 120 }];
+  });
+
+  assert.deepEqual(await companyDailyAccounts(id, range), {
+    income: 95, expenses: 120, operatingResult: -25, receipts: 100, delivery: 20, reversals: 25,
+  });
+});
+
 test('courier pre-request credential errors and HTTP rejection are definitive, transport timeouts are not',async t=>{
   const old=process.env.COURIER_ENCRYPTION_KEY;process.env.COURIER_ENCRYPTION_KEY='11'.repeat(32);t.after(()=>{if(old===undefined)delete process.env.COURIER_ENCRYPTION_KEY;else process.env.COURIER_ENCRYPTION_KEY=old;});
   await assert.rejects(delhiveryRequest({credentials:'invalid',environment:'staging'},'POST','/api/cmu/create.json'),e=>e.definitive===true);
@@ -150,17 +181,26 @@ test('own delivery records the destination branch name and rejects duplicate fre
   t.mock.method(Delivery,'create',async docs=>{created=docs[0];});
   await assert.rejects(ownOperation(admin,id,{action:'deliver',amount:1,receiver:'Receiver',phone:'9999999999'}),/Only To Pay/);
   await ownOperation(admin,id,{action:'deliver',amount:0,receiver:'Receiver',phone:'9999999999'});assert.equal(created.deliveryBranchName,'Destination');assert.equal(row.deliveryBranchName,'Destination');
+  assert.equal(row.ltDate, created.deliveryDate);
+  assert.equal(row.ltBranch, created.deliveryBranch);
+  assert.equal(row.ltCity, created.deliveryCity);
+  assert.equal(row.ltEmployee, created.deliveryEmployee);
 });
 
-function mockExternal(t, {disconnect=false,rejectOrder=false}={}) {
+function mockExternal(t, {disconnect=false,walletBalancePaise=6000}={}) {
   const oldKey=process.env.COURIER_ENCRYPTION_KEY, oldAdapter=axios.defaults.adapter;
   process.env.COURIER_ENCRYPTION_KEY='22'.repeat(32);t.after(()=>{axios.defaults.adapter=oldAdapter;if(oldKey===undefined)delete process.env.COURIER_ENCRYPTION_KEY;else process.env.COURIER_ENCRYPTION_KEY=oldKey;});
   const connection={enabled:true,connected:true,credentials:encryptCredentials({apiToken:'test'}),environment:'staging',clientName:'Test Client',sellerGst:'36ABCDE1234F1Z5'};
-  let connections=0, saved, orderCalls=0;
-  t.mock.method(CourierConnection,'findOne',()=>({select:async()=>++connections>1&&disconnect?null:connection}));
-  const origin={_id:branchId,branchUniqueId:'ORIGIN',name:'Origin',companyId,city:'Hyderabad',location:'Main',country:'India',pincode:'500001',delhiveryPickupLocation:'Main',ownershipType:'own'};
+  let saved, orderCalls=0;
+  t.mock.method(CourierConnection,'findOne',()=>({select:async()=>disconnect?null:connection}));
+  const origin={_id:branchId,branchUniqueId:'ORIGIN',name:'Origin',companyId,city:'Hyderabad',location:'Main',country:'India',pincode:'500001',delhiveryPickupLocation:'Main',ownershipType:'own',walletBalancePaise};
   t.mock.method(Branch,'findOne',()=>query(origin));t.mock.method(Branch,'find',()=>query([]));
-  t.mock.method(Booking,'findOne',filter=>query(filter._id?saved:null));t.mock.method(Booking,'findById',async()=>saved);
+  t.mock.method(Booking,'findOne',filter=>query(filter._id?saved:null));
+  t.mock.method(Booking, 'findOneAndUpdate', async (filter, update) => {
+    assert.equal(saved.provider.submissionState, filter['provider.submissionState']);
+    saved.provider.submissionState = update.$set['provider.submissionState'];
+    return saved;
+  });
   t.mock.method(Booking,'updateOne',async()=>({matchedCount:1}));
   t.mock.method(Counter,'findOneAndUpdate',async()=>({value:1001}));
   const sessions=t.mock.method(mongoose,'startSession',async()=>session);
@@ -168,32 +208,35 @@ function mockExternal(t, {disconnect=false,rejectOrder=false}={}) {
   t.mock.method(Booking.prototype,'save',async function(){saved=this;return this;});
   axios.defaults.adapter=async config=>{
     const response=data=>({status:200,statusText:'OK',headers:{},config,data});
-    if(config.url.includes('pin-codes'))return response({postal_codes:[{postal_code:{pin:520001,pre_paid:'Y'}}]});
+    if(config.url.includes('pin-codes'))return response({postal_codes:[{postal_code:{pin:500001,pickup:'Y'}},{postal_code:{pin:520001,pre_paid:'Y'}}]});
     if(config.url.includes('invoice/charges'))return response([{total_amount:50}]);
     if(config.url.includes('waybill/api/fetch'))return response('123456789012');
     assert.ok(config.url.includes('cmu/create'));orderCalls++;
-    if(rejectOrder)throw {response:{status:401}};
     throw {code:'ECONNABORTED'};
   };
-  const body={originId:branchId,category:'domestic',destinationCountry:'India',destinationPostalCode:'520001',toCity:'Vijayawada',receiverState:'Andhra Pradesh',senderName:'Sender',senderMobile:'9999999999',senderAddress:'Origin address',receiverName:'Receiver',receiverMobile:'8888888888',receiverAddress:'Destination address',bookingType:'paid',valueOfGoods:100,hsCode:'4901',shippingInvoice:'INV-1',packages:[{quantity:1,unitPrice:10,weight:1,length:10,width:10,height:10,packageType:'Box',contains:'Books'}],providerKey:'delhivery',courierId:'S',expectedAmount:50};
+  const body={originId:branchId,category:'domestic',destinationCountry:'India',destinationPostalCode:'520001',toCity:'Vijayawada',receiverState:'Andhra Pradesh',senderName:'Sender',senderMobile:'9999999999',senderAddress:'Origin address',receiverName:'Receiver',receiverMobile:'8888888888',receiverAddress:'Destination address',bookingType:'paid',valueOfGoods:100,hsCode:'4901',shippingInvoice:'INV-1',packages:[{quantity:1,unitPrice:10,weight:1,length:10,width:10,height:10,packageType:'Box',contains:'Books'}],providerKey:'delhivery',courierId:'S',expectedAmount:60};
   return {body,sessions,writes,get saved(){return saved;},get orderCalls(){return orderCalls;}};
 }
 
 test('courier disconnect before order creation cannot leave a reserved booking',async t=>{
   const state=mockExternal(t,{disconnect:true});
-  await assert.rejects(createShipment({name:'Test Logistics',operatingCategories:'both'},admin,state.body,'external-disconnect'),/purchase and connect/);
+  await assert.rejects(createShipment({name:'Test Logistics',operatingCategories:'both',createdAt:new Date()},admin,state.body,'external-disconnect'),{status:409});
   assert.equal(state.sessions.mock.callCount(),0);assert.equal(state.writes.mock.callCount(),0);assert.equal(state.orderCalls,0);
 });
 
-test('known provider rejection releases reserved quota; ambiguous order timeout keeps hold for reconciliation',async t=>{
-  const state=mockExternal(t,{rejectOrder:true});
-  const result=await createShipment({name:'Test Logistics',operatingCategories:'both'},admin,state.body,'external-rejected');
-  assert.equal(result.confirmationStatus,'failed');assert.equal(result.quotaStatus,'released');assert.equal(state.orderCalls,1);
-  assert.equal(state.writes.mock.callCount(),2);assert.equal(state.writes.mock.calls[0].arguments[1].$inc['bookingQuota.held'],1);assert.equal(state.writes.mock.calls[1].arguments[1].$inc['bookingQuota.held'],-1);
+test('insufficient branch funds block external bookings even during an unlimited trial',async t=>{
+  const state=mockExternal(t,{walletBalancePaise:5999});
+  await assert.rejects(createShipment({name:'Test Logistics',createdAt:new Date()},admin,state.body,'external-rejected'),{status:402});
+  assert.equal(state.sessions.mock.callCount(),0);assert.equal(state.orderCalls,0);
 });
 
-test('ambiguous provider timeout retains the hold instead of allowing duplicate shipment capacity',async t=>{
+test('unverified courier funds block external bookings even during an unlimited trial',async t=>{
   const state=mockExternal(t);
-  const result=await createShipment({name:'Test Logistics',operatingCategories:'both'},admin,state.body,'external-timeout');
-  assert.equal(result.confirmationStatus,'pending');assert.equal(result.quotaStatus,'held');assert.equal(state.writes.mock.callCount(),1);assert.equal(state.orderCalls,1);
+  const company={name:'Test Logistics',createdAt:new Date()};
+  const {quotes}=await shippingOptions(company,admin,state.body);
+  assert.deepEqual(quotes.map(quote=>[quote.carrierAmount,quote.amount]),[[50,60],[50,60]]);
+  const alert=t.mock.method(Branch,'updateOne',async()=>({matchedCount:1}));
+  await assert.rejects(createShipment(company,admin,state.body,'external-unverified'),{status:503});
+  assert.equal(alert.mock.callCount(),1);assert.equal(state.sessions.mock.callCount(),0);assert.equal(state.orderCalls,0);
+  assert.equal(alert.mock.calls[0].arguments[1].$set.courierWalletAlert.requiredPaise,5000);
 });

@@ -3,6 +3,16 @@ import { ApiError } from '../utils/api-error.js';
 import { companyAdmin } from './roles.js';
 import { phoneNumber } from '../utils/phone.js';
 
+export function applyDeliveryFields(booking, changes) {
+  Object.assign(booking, changes, {
+    bookingStatus: 4,
+    ltDate: changes.deliveryDate,
+    ltCity: changes.deliveryCity,
+    ltBranch: changes.deliveryBranch,
+    ltEmployee: changes.deliveryEmployee,
+  });
+}
+
 export async function deliverBooking(body, user) {
   if (!user?.companyId || !user.id && user.accountType !== 'company' || !user.branchId && !companyAdmin(user)) throw new ApiError(401, 'Company, user and branch details are required');
   const grnNo = Number(body.grnNo);
@@ -28,7 +38,7 @@ export async function deliverBooking(body, user) {
         receiverName: body.receiverName, receiverMobile: body.receiverMobile, toPayDeliveredAmount: amount,
       };
       await new Delivery({ ...changes, companyId: user.companyId, bookingId: booking._id, grnNo, bookingType: booking.bookingType }).save({ session });
-      Object.assign(booking, changes, { bookingStatus: 4, ltDate: deliveryDate, ltCity: changes.deliveryCity, ltBranch: changes.deliveryBranch, ltEmployee: changes.deliveryEmployee });
+      applyDeliveryFields(booking, changes);
       await booking.save({ session, validateModifiedOnly: true });
       return booking;
     });

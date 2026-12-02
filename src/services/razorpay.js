@@ -3,7 +3,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import Company from '../models/company.model.js';
 import Payment from '../models/payment.model.js';
 import { ApiError } from '../utils/api-error.js';
-import { PRICE_PAISE } from './billing.js';
+import { PRICE_PAISE, nextSubscriptionExpiry } from './billing.js';
 import { CourierConnection, QuotaEvent } from '../models/logistics.model.js';
 export const razorpayConfigured = () => !!process.env.RAZORPAY_KEY_ID && !!process.env.RAZORPAY_KEY_SECRET && !/dummy|replace|placeholder/i.test(process.env.RAZORPAY_KEY_ID + process.env.RAZORPAY_KEY_SECRET);
 export function signatureValid(payload, signature, secret) {
@@ -34,6 +34,9 @@ export async function activatePayment(orderId, payment) {
       if(order.purpose==='service') {
         if(!order.providerKey)throw new ApiError(409,'Service order has no provider');
         await CourierConnection.updateOne({companyId:company._id,providerKey:order.providerKey},{$set:{enabled:true}},{upsert:true,session});
+      } else if(order.purpose==='subscription') {
+        order.validTill = nextSubscriptionExpiry(company, now);
+        await Company.updateOne({_id:company._id},{$set:{'billing.paidUntil':order.validTill,companyAccess:true},$inc:{'billing.revision':1}},{session});
       } else {
         if(!Number.isSafeInteger(order.bookings)||order.bookings<1)throw new ApiError(409,'Legacy payment needs reviewed booking-pack migration; no unlimited plan is activated');
         await Company.updateOne({_id:company._id},{$inc:{'bookingQuota.purchased':order.bookings,'bookingQuota.revision':1},$set:{companyAccess:true}},{session});

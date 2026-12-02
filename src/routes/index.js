@@ -12,12 +12,11 @@ import parcelUnloadingRouter from "./parcel.unloading.route.js"
 import expensiveRouter from "./expensive.route.js"  
 import bankRouter from "./bank.route.js"
 import itemRouter from "./item.route.js"
-import vendorRouter from "./vendor.route.js"  
 import branchReportRouter from "./branch.report.route.js"  
 
 //company routes  
-import masterRouter from './cf.master.router.js'
-import cfExtraChargeRouter from './cf.extra.charge.router.js'
+import creditPartyRouter from './credit-party.router.js'
+import creditPartyChargeRouter from './credit-party-charge.router.js'
 import voucherRouter from './cf.voucher.generate.route.js'
 
 // subadmin data  routes
@@ -35,15 +34,14 @@ app.use("/multi-router",multiRouter)
 app.use("/extra-charge",extraChargeRouter)
 app.use("/parcel-unloading",parcelUnloadingRouter)  
 
-//cfmaster routes   
+// Credit party routes   
 
-app.use("/cfmaster",masterRouter)
-app.use("/cfextra-charge",cfExtraChargeRouter)
+app.use(["/credit-parties", "/cfmaster"], creditPartyRouter)
+app.use(["/credit-party-charges", "/cfextra-charge"], creditPartyChargeRouter);
 app.use("/voucher-generate",voucherRouter)
 app.use("/expensive",expensiveRouter)  
 app.use("/bank",bankRouter)
 app.use("/item",itemRouter)
-app.use("/vendor",vendorRouter)  
 
 app.use("/branch-report",branchReportRouter)  
 

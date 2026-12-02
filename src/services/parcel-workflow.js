@@ -4,6 +4,7 @@ import ParcelUnloading from '../models/parcel.unloading.model.js';
 import Branch from '../models/branch.model.js';
 import { ApiError } from '../utils/api-error.js';
 import { nextSequence } from './sequence.js';
+import { canBookFromBranch } from './booking-branch-access.js';
 
 export function validateParcelInput(body, user, { unloading = false, branchTransfer = false } = {}) {
   if (!user?.companyId || !user?.id && user.accountType !== 'company') throw new ApiError(401, 'Company and user details are required');
@@ -33,6 +34,10 @@ export function validateParcelInput(body, user, { unloading = false, branchTrans
 export async function recordParcel(body, user, options = {}) {
   const { unloading = false, branchTransfer = false } = options;
   const { grnNo, lrNumber } = validateParcelInput(body, user, options);
+  const offlineLoading = !unloading && !branchTransfer;
+  if (offlineLoading && user.branchId && !canBookFromBranch(user, body.fromBranch)) {
+    throw new ApiError(403, 'Select a pickup branch within your loading access');
+  }
   const Model = unloading ? ParcelUnloading : ParcelLoading;
   const voucherField = unloading ? 'unLoadingVoucher' : 'vocherNoUnique';
   const last = await Model.findOne({ companyId: user.companyId }).sort({ [voucherField]: -1 }).select(voucherField).lean();
@@ -47,8 +52,8 @@ export async function recordParcel(body, user, options = {}) {
       if(bookings.some(b=>b.fulfilment==='external'||b.confirmationStatus&&b.confirmationStatus!=='confirmed'))throw new ApiError(409,'Only confirmed own-logistics parcels can use branch operations');
       if(!['company_admin','superadmin'].includes(user.role)&&user.branchId){
         const branch=unloading?body.unloadBranch||body.branch:body.fromBranch;
-        if(branch!==user.branchId)throw new ApiError(403,'Use your assigned branch for this operation');
-        if(bookings.some(b=>{const owner=unloading?b.dropBranch:(b.bookingStatus===2?b.unloadingBranch:b.pickUpBranch);return owner&&owner!==user.branchId;}))throw new ApiError(403,'Selected parcels belong to another branch');
+        if(!offlineLoading && branch!==user.branchId)throw new ApiError(403,'Use your assigned branch for this operation');
+        if(bookings.some(b=>{const owner=unloading?b.dropBranch:(b.bookingStatus===2?b.unloadingBranch:b.pickUpBranch);return owner&&owner!==branch;}))throw new ApiError(403,'Selected parcels belong to another branch');
       }
       const lrSet = new Set(lrNumber);
       if (bookings.some(booking => !lrSet.has(booking.lrNumber))) throw new ApiError(400, 'LR numbers do not match the selected GRNs');

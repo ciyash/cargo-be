@@ -17,36 +17,91 @@ export async function delhiveryRequest(connection,method,path,{params,data,form=
   try{
     const response=await axios({baseURL,url:path,method,params,data,headers:{Authorization:`Token ${apiToken}`,Accept:'application/json',...(form?{'Content-Type':'application/x-www-form-urlencoded'}:{'Content-Type':'application/json'})},timeout:20000,maxRedirects:0,maxContentLength:4*1024*1024});
     return response.data;
-  }catch(error){const status=error.response?.status,e=new ApiError(status===401||status===403?403:status===429?429:status===400||status===422?422:502,status===401||status===403?'Delhivery API token was rejected. Reconnect the correct account/environment.':status===429?'Delhivery rate limit reached; wait before refreshing.':status===400||status===422?'Delhivery rejected the request. Check the registered warehouse, address and shipment details.':'Delhivery response unavailable. Check the existing shipment before retrying.');
+  }catch(error){const status=error.response?.status,e=new ApiError(status===401||status===403?403:status===429?429:status===400||status===422?422:502,status===401||status===403?'Delhivery API token was rejected. Reconnect the correct account/environment.':status===429?'Delhivery rate limit reached; wait before refreshing.':status===400||status===422?'Delhivery rejected the request. Check the registered pickup location, address and shipment details.':'Delhivery response unavailable. Check the existing shipment before retrying.');
     // A manifestation rejection can still have partially saved a package. Only
     // an authentication rejection conclusively means no order was accepted.
     e.definitive=[401,403].includes(status);throw e;}
 }
 
+function shipmentAccountDetails(input) {
+  const clientName=text(input.clientName,'registered Delhivery client name');
+  const sellerGst=String(input.sellerGst||'').trim().toUpperCase();
+  if(!/^\d{2}[A-Z0-9]{13}$/.test(sellerGst))throw new ApiError(400,'Provide the registered 15-character seller GSTIN');
+  return {clientName,sellerGst};
+}
+
 export async function connectDelhivery(companyId,input){
   const environment=input.environment;if(!Object.hasOwn(hosts,environment))throw new ApiError(400,'Select staging or production');
   const apiToken=text(input.apiToken,'Delhivery API token',500);if(/\s/.test(apiToken))throw new ApiError(400,'Enter the API token without spaces or the Token prefix');
-  const clientName=text(input.clientName,'registered Delhivery client name');
-  const sellerGst=String(input.sellerGst||'').trim().toUpperCase();if(!/^\d{2}[A-Z0-9]{13}$/.test(sellerGst))throw new ApiError(400,'Provide the registered 15-character seller GSTIN');
+  const details = input.clientName !== undefined || input.sellerGst !== undefined ? shipmentAccountDetails(input) : null;
   const credentials=encryptCredentials({apiToken}),candidate={credentials,environment};
-  const testPin=pin(input.testPin||'500001');
+  const testPin=pin(input.testPin||(environment==='staging'?'500035':'500001'));
   const verified=await delhiveryRequest(candidate,'GET','/api/kinko/v1/invoice/charges/.json',{params:{md:'S',cgm:1000,o_pin:testPin,d_pin:testPin,ss:'Delivered'}});
   if(!Array.isArray(verified)||!verified.length||verified[0]?.total_amount==null||verified[0]?.total_amount===''||!Number.isFinite(Number(verified[0]?.total_amount)))throw new ApiError(422,'Delhivery shipping-rate access could not be verified for this token/environment');
-  const row=await CourierConnection.findOneAndUpdate({companyId,providerKey:'delhivery'},{$set:{credentials,environment,clientName,sellerGst,accountLabel:String(input.accountLabel||clientName).slice(0,150),connected:true},$unset:{token:1,tokenExpiresAt:1}}, {upsert:true,new:true,runValidators:true});
-  return {connected:true,enabled:!!row.enabled,environment,clientName,accountLabel:row.accountLabel};
+  const scope = {companyId,providerKey:'delhivery'};
+  const current = details ? null : await CourierConnection.findOne({...scope,environment,connected:true}).select('+credentials').lean();
+  let preserveDetails = false;
+  if (current?.credentials) {
+    try { preserveDetails = decryptCredentials(current.credentials).apiToken === apiToken; } catch {}
+  }
+  const filter = preserveDetails ? {...scope,credentials:current.credentials} : scope;
+  const row=await CourierConnection.findOneAndUpdate(filter,{
+    $set:{credentials,environment,...details,accountLabel:String(input.accountLabel||details?.clientName||(preserveDetails&&current.accountLabel)||'Delhivery').slice(0,150),connected:true},
+    $unset:{token:1,tokenExpiresAt:1,...(!details&&!preserveDetails?{clientName:1,sellerGst:1}:{})},
+  }, {upsert:!preserveDetails,new:true,runValidators:true});
+  if (!row) throw new ApiError(409,'Delhivery connection changed. Reload Courier Services and try again.');
+  return {connected:true,enabled:!!row.enabled,environment,clientName:row.clientName,accountLabel:row.accountLabel};
 }
 
-export function validateDelhiveryParcel(input,origin){
+export async function saveDelhiveryShipmentDetails(companyId,input) {
+  if (typeof input.environment !== 'string' || !Object.hasOwn(hosts, input.environment)) {
+    throw new ApiError(400,'Select staging or production');
+  }
+  const details = shipmentAccountDetails(input);
+  const result = await CourierConnection.updateOne({
+    companyId, providerKey:'delhivery', connected:true, environment:input.environment,
+  }, {$set:details}, {runValidators:true});
+  if (!result.matchedCount) throw new ApiError(409,'Delhivery connection changed. Reload Courier Services and try again.');
+  return details;
+}
+
+export function requireDelhiveryShipmentDetails(connection) {
+  if (!connection.clientName?.trim() || !connection.sellerGst?.trim()) {
+    throw new ApiError(409,'Company Admin must save Delhivery shipment account details in Courier Services.');
+  }
+}
+
+function validateDelhiveryRoute(input,origin){
   if(input.category!=='domestic'||String(input.destinationCountry).toLowerCase()!=='india')throw new ApiError(422,'Delhivery Express adapter currently supports domestic India shipments only');
   pin(origin.pincode);pin(input.destinationPostalCode);
-  if(!origin.delhiveryPickupLocation?.trim())throw new ApiError(422,'Company Admin must map this branch to its registered Delhivery pickup warehouse in Courier Services');
+}
+export function requireDelhiveryPickupWarehouse(origin){
+  if(!origin.delhiveryPickupLocation?.trim())throw new ApiError(422,'Ask your Company Admin to map this branch to its registered Delhivery pickup location in Courier Services');
+}
+function validateSingleParcel(input){
   if(input.packages.length!==1||input.packages[0].quantity!==1)throw new ApiError(422,'Book one physical parcel at a time with its combined contents, total weight and outer dimensions');
 }
+export function validateDelhiveryParcel(input,origin){
+  validateDelhiveryRoute(input,origin);
+  validateSingleParcel(input);
+  requireDelhiveryPickupWarehouse(origin);
+}
+export async function delhiveryCoverage(connection,input,origin){
+  validateDelhiveryRoute(input,origin);
+  const originPin = pin(origin.pincode);
+  const destinationPin = pin(input.destinationPostalCode);
+  const coverage=await delhiveryRequest(connection,'GET','/c/api/pin-codes/json/',{params:{filter_codes:[...new Set([originPin,destinationPin])].join(',')}});
+  const codes = Array.isArray(coverage.delivery_codes) ? coverage.delivery_codes : (coverage.postal_codes || []);
+  const service = code => codes.find(row => String(row?.postal_code?.pin) === code)?.postal_code;
+  return {
+    pickupAvailable: String(service(originPin)?.pickup).toUpperCase() === 'Y',
+    deliveryAvailable: String(service(destinationPin)?.pre_paid).toUpperCase() === 'Y',
+  };
+}
 export async function delhiveryQuotes(connection,input,origin){
-  validateDelhiveryParcel(input,origin);
-  const coverage=await delhiveryRequest(connection,'GET','/c/api/pin-codes/json/',{params:{filter_codes:pin(input.destinationPostalCode)}});
-  const service=coverage.postal_codes?.map(p=>p.postal_code).find(p=>String(p?.pin)===pin(input.destinationPostalCode));
-  if(!service||String(service.pre_paid).toUpperCase()!=='Y')return [];
+  validateSingleParcel(input);
+  const {pickupAvailable, deliveryAvailable}=await delhiveryCoverage(connection,input,origin);
+  if(!pickupAvailable||!deliveryAvailable)return [];
   const cgm=Math.ceil(input.packages[0].weight*1000);
   const results=await Promise.allSettled(['S','E'].map(async mode=>{
     const rates=await delhiveryRequest(connection,'GET','/api/kinko/v1/invoice/charges/.json',{params:{md:mode,cgm,o_pin:pin(origin.pincode),d_pin:pin(input.destinationPostalCode),ss:'Delivered'}});
@@ -62,6 +117,7 @@ export async function fetchDelhiveryWaybill(connection){
   const awb=String(value||'').trim();if(!/^\d{8,30}$/.test(awb))throw new ApiError(502,'Delhivery did not return a valid waybill');return awb;
 }
 export function delhiveryPayload(connection,b,origin){
+  requireDelhiveryShipmentDetails(connection);
   validateDelhiveryParcel(b,origin);
   const p=b.packages[0],invoice=b.shippingInvoice;
   if(!/^\d{4,10}$/.test(b.hsCode||''))throw new ApiError(400,'Provide the goods HSN code for Delhivery');

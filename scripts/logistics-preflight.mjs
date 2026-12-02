@@ -16,6 +16,15 @@ try {
     if(process.argv.includes('--create-indexes'))await model.createIndexes();
     const indexes=await model.collection.indexes().catch(error=>{if(error.code===26)return [];throw error;});
     console.log(JSON.stringify({model:model.modelName,indexes:indexes.map(i=>({key:i.key,unique:!!i.unique})),declared:model.schema.indexes().map(([key,options])=>({key,unique:!!options.unique}))}));
+    if (model === Booking && !indexes.some(index =>
+      index.unique && JSON.stringify(index.key) === JSON.stringify({ companyId: 1, requestKey: 1 }) &&
+      index.partialFilterExpression?.requestKey?.$type === 'string' &&
+      Object.keys(index.partialFilterExpression).length === 1 &&
+      Object.keys(index.partialFilterExpression.requestKey).length === 1
+    )) {
+      console.error('Required booking idempotency index is missing. Provision the declared Booking indexes before deployment.');
+      process.exitCode = 1;
+    }
   }
 }catch(error){console.error('Logistics preflight failed:',error.name==='MongooseServerSelectionError'?'Database unavailable':error.message);process.exitCode=1;}
 finally{await mongoose.disconnect();}

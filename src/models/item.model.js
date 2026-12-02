@@ -42,10 +42,6 @@ const itemSchema = new mongoose.Schema({
     description: {
       type: String,
       default: ''
-    },
-    preferredVendor: {
-      type: String,
-      default: ''
     }
   }
 }, {

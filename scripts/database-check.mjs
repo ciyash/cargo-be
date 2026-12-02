@@ -2,7 +2,6 @@ import 'dotenv/config';
 import mongoose from 'mongoose';
 import "../src/models/bank.model.js";
 import "../src/models/item.model.js";
-import "../src/models/vendor.model.js";
 import "../src/models/expensive.model.js";
 import "../src/models/booking.model.js";
 import "../src/models/parcel.loading.model.js";
@@ -16,7 +15,7 @@ try {
   const transactions = Boolean(hello.setName || hello.msg === 'isdbgrid');
   console.log(JSON.stringify({ transactionCapableTopology: transactions }));
   if (!transactions) process.exitCode = 1;
-  for (const name of ['Bank', 'Item', 'Vendor', 'Expense', 'ExpenseType', 'Customer', 'AccountCat', 'AccountSubCat', 'BranchDailySnapshot']) {
+  for (const name of ['Bank', 'Item', 'Expense', 'ExpenseType', 'Customer', 'AccountCat', 'AccountSubCat', 'BranchDailySnapshot']) {
     const missingCompany = await mongoose.model(name).countDocuments({ $or: [{ companyId: { $exists: false } }, { companyId: null }] });
     console.log(JSON.stringify({ model: name, recordsNeedingCompanyBackfill: missingCompany }));
     if (missingCompany) process.exitCode = 1;

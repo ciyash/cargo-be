@@ -59,3 +59,14 @@ The account model is `src/models/admin.auth.model.js`, and its MongoDB collectio
 - Report/demo documents and private database backup manifests remain in their existing locations. A source-folder change does not require a database migration.
 
 See `docs/CODE-STRUCTURE.md` for the main workflows and important entry points.
+# Dedicated company deployments
+
+Set `TENANT_COMPANY_ID` to a unique MongoDB ObjectId for a dedicated backend deployment. Give that deployment its own `MONGO_URI`, database-scoped credentials, signing secrets, and URL. Use a separate MongoDB cluster for each company that needs independent database availability. Start each backend with `npm start` and send the company's registration and subsequent CRM requests to that backend's URL. The deployment binds its database to the configured company ID on first boot and accepts one registered company.
+
+For local deployment with separate dotenv files, set `DOTENV_CONFIG_PATH` to the intended file before starting each process and use distinct ports. Existing shared installations can continue without `TENANT_COMPANY_ID`.
+
+For one public signup page, set `COMPANY_ONBOARDING_FILE` on the signup backend. Its MongoDB stores signup assignments. Bring up spare dedicated backends with `TENANT_COMPANY_ID` and `TENANT_MANAGED_SIGNUP=true`, each on its own cluster. Add each spare to the private JSON file as an array entry with `companyId`, `uri` (a database-scoped MongoDB URI), `apiUrl` (the dedicated backend origin), and `workspaceUrl` (the Angular deployment origin configured to use that backend). Use HTTPS for deployed origins and keep the file out of source control. Point the common Angular signup page at the signup backend. Successful registration returns its assigned `apiUrl` and `workspaceUrl`, and the signup page shows the assigned workspace login link.
+
+Signup atomically reserves an available deployment and creates the account and welcome quota in its assigned database. Retrying with the same email and password returns the same workspace. Reload the coordinator after adding spare deployments. This workflow allocates prepared capacity. Cloud cluster and frontend hosting creation are deployment tasks.
+
+To verify signup and database outage isolation locally, run `node scripts/test-tenant-isolation.mjs <path-to-mongod>`. The test starts a signup coordinator and two disposable dedicated deployments, registers both companies through the coordinator, verifies their assigned URLs, stops one tenant database, and checks that its peer can still log in, book, and read the booking report.

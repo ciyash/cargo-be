@@ -100,6 +100,15 @@ test('loading saves parcel and updates company bookings within the same transact
   assert.equal(state.updates[0].options.session, state.session);
   assert.equal(state.ended, 1);
 });
+test('City Admin offline loading accepts another branch in the assigned city and rejects an outside branch', async t => {
+  const admin = { ...user, role: 'admin', branchId: 'MAIN001', bookingBranchCodes: ['MAIN001', 'CITY002'] };
+  const state = mockWorkflow(t, { rows: [{ ...booking(), pickUpBranch: 'CITY002' }] });
+  const result = await recordParcel({ ...input(), fromBranch: 'CITY002' }, admin);
+  assert.equal(result.parcel.fromBranch, 'CITY002');
+  assert.equal(state.updates[0].update.$set.ltBranch, 'CITY002');
+  await assert.rejects(recordParcel({ ...input(), fromBranch: 'OUTSIDE' }, admin), { status: 403 });
+  assert.equal(state.transactions, 1);
+});
 test('companywide Admin loading records the selected branch without an assigned login branch',async t=>{
  const state=mockWorkflow(t);
  await recordParcel(input(),{...user,role:'company_admin',branchId:null,branchName:''});
@@ -259,15 +268,92 @@ test('mounted routes load and HTTP boundaries reject missing auth and malformed 
   await new Promise(resolve => server.once('listening', resolve));
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
   const base = `http://127.0.0.1:${server.address().port}`;
-  for (const url of ['/branch-report/MAIN/live-snapshot', '/bank/get', '/item/get', '/vendor/get', '/booking']) {
+  for (const url of ['/branch-report/MAIN/live-snapshot', '/bank/get', '/item/get', '/booking']) {
     const res = await fetch(base + url, { method: url.includes('create-order') ? 'POST' : 'GET' });
     assert.equal(res.status, 401, url);
   }
   const malformed = await fetch(base + '/subadmin-auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{bad' });
   assert.equal(malformed.status, 400);
   assert.equal((await fetch(base + '/missing')).status, 404);
+  assert.equal((await fetch(base + '/vendor/get')).status, 404);
   assert.equal((await fetch(base + '/shiprocket/create-order',{method:'POST'})).status,404);
   const health = await fetch(base + '/health');
   assert.equal(health.status, mongoose.connection.readyState === 1 ? 200 : 503);
   assert.equal(health.headers.get('x-powered-by'), null);
+});
+
+test('pickup wallet queries are limited to the company and staff assigned branch', async t => {
+  const companySecret = 'pickup-wallet-company-test';
+  const staffSecret = 'pickup-wallet-staff-test';
+  const original = [process.env.COMPANY_SECRET, process.env.JWT_SECRET];
+  process.env.COMPANY_SECRET = companySecret;
+  process.env.JWT_SECRET = staffSecret;
+  t.after(() => ['COMPANY_SECRET', 'JWT_SECRET'].forEach((key, index) => {
+    if (original[index] === undefined) delete process.env[key];
+    else process.env[key] = original[index];
+  }));
+  const branchId = '507f1f77bcf86cd799439014';
+  t.mock.method(Company, 'findById', () => query({ name: 'Test company' }));
+  let role = 'staff';
+  t.mock.method(Subadmin, 'findOne', () => query({ role, companyId: user.companyId, branchId }));
+  const lookups = t.mock.method(Branch, 'findOne', filter => query(
+    filter.branchUniqueId === 'OTHER' ? null : {
+      _id: branchId, branchUniqueId: 'MAIN001', city: 'Hyderabad', walletBalancePaise: filter.branchUniqueId === 'EAST001' ? 0 : 17000,
+    }
+  ));
+  const server = createApp().listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+  const request = (branch, token) => fetch(
+    `http://127.0.0.1:${server.address().port}/workspace/branch-wallet${branch ? '?branch='+branch : ''}`,
+    { headers: { Authorization: 'Bearer ' + token } }
+  );
+  const manager = jwt.sign({ companyId: user.companyId, role: 'company' }, companySecret);
+  const staff = jwt.sign({ companyId: user.companyId, id: user.id }, staffSecret);
+  assert.deepEqual(await (await request('EAST001', manager)).json(), { balancePaise: 0 });
+  assert.deepEqual(lookups.mock.calls.at(-1).arguments[0], { companyId: user.companyId, branchUniqueId: 'EAST001' });
+  assert.equal((await request('OTHER', manager)).status, 404);
+  assert.equal((await request('EAST001', staff)).status, 403);
+  assert.deepEqual(await (await request('MAIN001', staff)).json(), { balancePaise: 17000 });
+  assert.deepEqual(lookups.mock.calls.at(-1).arguments[0], { companyId: user.companyId, branchUniqueId: 'MAIN001', _id: branchId });
+  assert.deepEqual(await (await request('', staff)).json(), { balancePaise: 17000 });
+
+  role = 'admin';
+  const main = { name: 'Ameerpet', branchUniqueId: 'MAIN001', branchType: 'main', city: 'Hyderabad' };
+  const regular = { name: 'KPHB Colony', branchUniqueId: 'EAST001', branchType: 'normal', city: 'Hyderabad' };
+  t.mock.method(Branch, 'find', filter => {
+    assert.equal(filter.companyId, user.companyId);
+    assert.ok(filter.city.test('Hyderabad'));
+    assert.equal(filter.city.test('Bengaluru'), false);
+    return query([main, regular]);
+  });
+  const pickup = await fetch(`http://127.0.0.1:${server.address().port}/workspace/pickup-branches`, {
+    headers: { Authorization: 'Bearer ' + staff },
+  });
+  assert.deepEqual(await pickup.json(), { branches: [main, regular], defaultBranchCode: 'MAIN001' });
+  assert.deepEqual(await (await request('EAST001', staff)).json(), { balancePaise: 0 });
+  assert.equal((await request('OTHER', staff)).status, 403);
+
+  let walletBalance = 17000;
+  const writes = t.mock.method(Branch, 'findOneAndUpdate', (scope, update) => {
+    assert.equal(scope.companyId, user.companyId);
+    assert.equal(scope._id, branchId);
+    if (scope.walletBalancePaise !== walletBalance) return query(null);
+    walletBalance = update.$set.walletBalancePaise;
+    return query({ _id: branchId, walletBalancePaise: walletBalance });
+  });
+  t.mock.method(Branch, 'exists', async () => ({ _id: branchId }));
+  const edit = (token, amount, expectedBalancePaise) => fetch(
+    `http://127.0.0.1:${server.address().port}/workspace/branches/${branchId}/wallet`,
+    {
+      method: 'PATCH', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ amount, expectedBalancePaise }),
+    }
+  );
+  assert.equal((await edit(staff, '0', 17000)).status, 403);
+  assert.equal((await edit(manager, '-1', 17000)).status, 400);
+  assert.equal(writes.mock.callCount(), 0);
+  assert.deepEqual(await (await edit(manager, '85.75', 17000)).json(), { branchId, balancePaise: 8575 });
+  assert.equal((await edit(manager, '0', 17000)).status, 409);
+  assert.deepEqual(await (await edit(manager, '0', 8575)).json(), { branchId, balancePaise: 0 });
 });

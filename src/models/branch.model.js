@@ -4,6 +4,15 @@ const branchSchema = new mongoose.Schema({
   companyId: { type: mongoose.Schema.Types.ObjectId, ref: "Company", required: true },
   branchUniqueId: { type: String, required: true },
   openingBalance: { type: Number, default: 0 },
+  walletBalancePaise: { type: Number, default: 0, min: 0, select: false },
+  courierWalletAlert: {
+    type: new mongoose.Schema({
+      attemptedAt: Date,
+      attemptedBy: String,
+      requiredPaise: Number,
+    }, { _id: false }),
+    select: false,
+  },
   createdBy: {
     type: mongoose.Schema.Types.ObjectId,
     ref: "Admin",
