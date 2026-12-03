@@ -523,7 +523,7 @@ const updateAdmin = async (req, res) => {
     res.status(500).json({ message: "Server error", error: error.message });
   }
 };
-
+    
 
 
 const deletePersons = async (req, res) => {
@@ -561,3 +561,4 @@ export default {
   deletePersons
 };
 
+   

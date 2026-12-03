@@ -14,6 +14,8 @@ import CreditParty from "../models/credit-party.model.js";
 import Company from "../models/company.model.js";
 import ParcelLoading from "../models/parcel.loading.model.js";
 import ParcelUnloading from "../models/parcel.unloading.model.js";
+import { bookingBranchCondition } from "../services/booking-branch-access.js";
+import { companyAdmin } from "../services/roles.js";
 import Branch from "../models/branch.model.js";
 import moment from "moment";
 import mongoose from "mongoose";
@@ -2363,7 +2365,8 @@ const branchWiseCollectionReport = async (req, res) => {
       companyId: new mongoose.Types.ObjectId(companyId),
     };
     if (fromCity) filter.fromCity = fromCity;
-    if (pickUpBranch) filter.pickUpBranch = pickUpBranch;
+    if (req.user.role === "staff") filter.pickUpBranch = bookingBranchCondition(req.user);
+    else if (pickUpBranch) filter.pickUpBranch = pickUpBranch;
     if (bookedBy) filter.bookedBy = new mongoose.Types.ObjectId(bookedBy);
 
     const reportData = await Booking.aggregate([
@@ -3152,7 +3155,10 @@ const bookingTypeWiseCollection = async (req, res) => {
 const parcelBranchConsolidatedReport = async (req, res) => {
   const report = payload => sendReport(req, res, payload, 'parcelBranchConsolidatedReport');
   try {
-    const { fromDate, toDate, fromCity, pickUpBranch } = req.body;
+    const { fromDate, toDate, fromCity } = req.body;
+    const pickUpBranch = req.user?.role === "staff"
+      ? bookingBranchCondition(req.user)
+      : req.body.pickUpBranch;
     const companyId = req.user?.companyId;
 
     if (!companyId) {
@@ -3165,10 +3171,6 @@ const parcelBranchConsolidatedReport = async (req, res) => {
       return res
         .status(400)
         .json({ message: "your Subadmin fromCity required" });
-    }
-
-    if (req.user?.role === "staff" && !pickUpBranch) {
-      return res.status(400).json({ message: "pickUpBranch required" });
     }
 
     const from = reportDayStart(fromDate);
@@ -4415,7 +4417,10 @@ const parcelStatusDateDifferenceReport = async (req, res) => {
 
     if (fromCity) query.fromCity = { $regex: new RegExp(`^${escapeRegex(fromCity)}$`, "i") };
     if (toCity) query.toCity = { $regex: new RegExp(`^${escapeRegex(toCity)}$`, "i") };
-    if (bookingStatus !== "all") query.bookingStatus = bookingStatus;
+    if (req.user.role === "staff") query.pickUpBranch = bookingBranchCondition(req.user);
+    if (bookingStatus != null && bookingStatus !== "" && bookingStatus !== "all") {
+      query.bookingStatus = bookingStatus;
+    }
 
     // Select required fields
     const page = await queryReportPage(Booking.find(query).sort({ _id: 1 }).select(
@@ -4447,6 +4452,26 @@ const parcelStatusDateDifferenceReport = async (req, res) => {
   }
 };
 
+function applyReportOriginCities(query, fromCity) {
+  const values = Array.isArray(fromCity) ? fromCity : [fromCity];
+  const cities = values.filter(city => typeof city === "string" && city.trim() && city.toLowerCase() !== "all");
+  if (cities.length) query.fromCity = { $in: cities };
+}
+
+function scopeDeliveryReport(query, user) {
+  if (!companyAdmin(user)) {
+    query.$and = [{ dropBranch: bookingBranchCondition(user) }];
+  }
+}
+
+function pendingDeliveryWindow(start, end) {
+  const range = { $gte: start, $lte: end };
+  return [
+    { unloadingDate: range },
+    { unloadingDate: null, bookingDate: range },
+  ];
+}
+
 const pendingDeliveryStockReport = async (req, res) => {
   let databasePagination;
   const report = payload => sendReportPage(res, payload, databasePagination);
@@ -4470,7 +4495,6 @@ const pendingDeliveryStockReport = async (req, res) => {
     const startDate = reportDayStart(fromDate);
     const endDate = reportDayEnd(toDate);
 
-    const isFromCityAll = !fromCity || fromCity.toLowerCase() === "all";
     const isToCityAll = !toCity || toCity.toLowerCase() === "all";
     const isPickUpBranchAll =
       !pickUpBranch || pickUpBranch.toLowerCase() === "all";
@@ -4479,13 +4503,14 @@ const pendingDeliveryStockReport = async (req, res) => {
     const query = {
       companyId: new mongoose.Types.ObjectId(companyId),
       bookingStatus: 2, // pending delivery
-      bookingDate: { $gte: startDate, $lte: endDate },
+      $or: pendingDeliveryWindow(startDate, endDate),
     };
 
-    if (!isFromCityAll) query.fromCity = fromCity;
-    if (!isToCityAll) query.toCity = toCity;
+    applyReportOriginCities(query, fromCity);
+    if (req.user.role !== "staff" && (!isToCityAll)) query.toCity = toCity;
     if (!isPickUpBranchAll) query.pickUpBranch = pickUpBranch;
     if (!isDropBranchAll) query.dropBranch = dropBranch;
+    scopeDeliveryReport(query, req.user);
 
     const options = getReportPagination(req);
 
@@ -4493,7 +4518,7 @@ const pendingDeliveryStockReport = async (req, res) => {
       { $match: query },
       {
         $facet: {
-          records: [{ $sort: { bookingDate: -1, _id: -1 } }, { $skip: options.skip }, { $limit: options.limit }],
+          records: [{ $sort: { unloadingDate: -1, bookingDate: -1, _id: -1 } }, { $skip: options.skip }, { $limit: options.limit }],
           totalData: [
             {
               $group: {
@@ -4663,15 +4688,16 @@ const pendingDeliveryLuggageReport = async (req, res) => {
 
     const query = {
       companyId,
-      bookingDate: { $gte: start, $lte: end },
+      $or: pendingDeliveryWindow(start, end),
       bookingStatus: 2,
     };
 
-    if (fromCity) query.fromCity = fromCity;
-    if (toCity) query.toCity = toCity;
-    if (pickUpBranch) query.pickUpBranch = pickUpBranch;
-    if (dropBranch) query.dropBranch = dropBranch;
-    if (bookingType) query.bookingType = bookingType;
+    applyReportOriginCities(query, fromCity);
+    if (req.user.role !== "staff" && (toCity && toCity !== "all")) query.toCity = toCity;
+    if (pickUpBranch && pickUpBranch !== "all") query.pickUpBranch = pickUpBranch;
+    if (dropBranch && dropBranch !== "all") query.dropBranch = dropBranch;
+    if (bookingType && bookingType !== "all") query.bookingType = bookingType;
+    scopeDeliveryReport(query, req.user);
 
     const page = await queryReportPage(Booking.find(query).sort({ _id: 1 })
       .select(
@@ -4791,11 +4817,12 @@ const parcelReceivedStockReport = async (req, res) => {
 
     const query = { companyId };
 
-    if (fromCity) query.fromCity = fromCity;
-    if (toCity) query.toCity = toCity;
+    applyReportOriginCities(query, fromCity);
+    if (req.user.role !== "staff" && (toCity)) query.toCity = toCity;
     if (pickUpBranch) query.pickUpBranch = pickUpBranch;
     if (dropBranch) query.dropBranch = dropBranch;
     if (receiverName) query.receiverName = receiverName;
+    scopeDeliveryReport(query, req.user);
 
     const options = getReportPagination(req);
     const bookingMatch = Booking.find({ $and: [query, legacyDataFilter(req.user) || {}] }).cast(Booking);
@@ -4905,10 +4932,11 @@ const deliveredStockReport = async (req, res) => {
       bookingStatus: 4,
     };
 
-    if (fromCity) query.fromCity = fromCity;
-    if (toCity) query.toCity = toCity;
-    if (pickUpBranch) query.pickUpBranch = pickUpBranch;
-    if (dropBranch) query.dropBranch = dropBranch;
+    applyReportOriginCities(query, fromCity);
+    if (req.user.role !== "staff" && (toCity && toCity !== "all")) query.toCity = toCity;
+    if (pickUpBranch && pickUpBranch !== "all") query.pickUpBranch = pickUpBranch;
+    if (dropBranch && dropBranch !== "all") query.dropBranch = dropBranch;
+    scopeDeliveryReport(query, req.user);
 
     const options = getReportPagination(req);
     const match = Booking.find(query).cast(Booking);
@@ -5075,10 +5103,13 @@ const pendingDispatchStockReport = async (req, res) => {
       confirmationStatus: { $nin: ['pending', 'failed'] },
     };
 
-    if (fromCity && fromCity !== "all") query.fromCity = fromCity;
-    if (toCity && toCity !== "all") query.toCity = toCity;
-    if (pickUpBranch && pickUpBranch !== "all")
-      query.pickUpBranch = pickUpBranch;
+    applyReportOriginCities(query, fromCity);
+    if (req.user.role === "staff") {
+      scopeDeliveryReport(query, req.user);
+    } else {
+      if (req.user.role !== "staff" && (toCity && toCity !== "all")) query.toCity = toCity;
+      if (pickUpBranch && pickUpBranch !== "all") query.pickUpBranch = pickUpBranch;
+    }
 
     const match = Booking.find(query).cast(Booking);
     const options = getReportPagination(req);
@@ -5097,7 +5128,7 @@ const pendingDispatchStockReport = async (req, res) => {
     if (!totalRecords) {
       return sendEmptyReport(req, res, {
         success: false,
-        message: "No pending deliveries found for the given criteria",
+        message: "No parcels pending dispatch found for the selected filters",
       });
     }
 
@@ -5208,6 +5239,10 @@ const dispatchedMemoReport = async (req, res) => {
     if (dropBranch && dropBranch !== "all") query.dropBranch = dropBranch;
     if (vehicalNumber && vehicalNumber !== "all")
       query.vehicalNumber = vehicalNumber;
+
+    if (req.user.role === "staff") {
+      query.pickUpBranch = bookingBranchCondition(req.user);
+    }
 
     const types = ['paid', 'toPay', 'credit'];
     const normalizeType = { $let: {
@@ -5349,15 +5384,20 @@ const parcelIncomingLuggagesReport = async (req, res) => {
 
     const query = {
       companyId, // ensure filtering by company
-      bookingDate: { $gte: start, $lte: end },
+      $or: [
+        { loadingDate: { $gte: start, $lte: end } },
+        { loadingDate: null, bookingDate: { $gte: start, $lte: end } },
+      ],
       bookingStatus: 1,
     };
 
-    if (fromCity && fromCity !== "all") query.fromCity = fromCity;
-    if (toCity && toCity !== "all") query.toCity = toCity;
-    if (pickUpBranch && pickUpBranch !== "all")
-      query.pickUpBranch = pickUpBranch;
-    if (dropBranch && dropBranch !== "all") query.dropBranch = dropBranch;
+    if (req.user.role !== "staff") {
+      if (fromCity && fromCity !== "all") query.fromCity = fromCity;
+      if (toCity && toCity !== "all") query.toCity = toCity;
+      if (pickUpBranch && pickUpBranch !== "all") query.pickUpBranch = pickUpBranch;
+      if (dropBranch && dropBranch !== "all") query.dropBranch = dropBranch;
+    }
+    scopeDeliveryReport(query, req.user);
 
     const page = await queryReportPage(Booking.find(query).sort({ _id: 1 })
       .select(
